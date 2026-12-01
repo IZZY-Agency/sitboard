@@ -259,6 +259,8 @@ type hostAnswer struct {
 	at        time.Time
 	known     bool
 	subfolder string // glab's "subfolder" for this host, slashes trimmed; "" for none
+	api       string // the https site glab sends this host's calls to, as its config writes it (glabRoute.site); "" for none
+	apiUnread bool   // glab's config could not be read for api (api is ""): nothing learned about the route
 	nowhere   bool   // glab said it is logged in to no host at all
 }
 
@@ -268,7 +270,8 @@ type Provider struct {
 	bin      string
 	off      bool
 	timeout  time.Duration
-	run      runner.Func // nil: real processes
+	run      runner.Func                                                                         // nil: real processes
+	runEnv   func(ctx context.Context, env []string, bin string, args ...string) ([]byte, error) // tests: a call with env added (execEnv); nil: run, or a real process
 	now      func() time.Time
 	found    func(string) string // finds bin's absolute path (findGlab)
 	goos     string              // runtime.GOOS: how the account is looked up (osAccount)
@@ -291,14 +294,19 @@ type Provider struct {
 	forgotten     map[string]uint64     // host and project → times its answers were dropped
 	health        source.State
 	healthNote    string
-	hostHealth    map[string]string // host → the line for its last failed call (setHostHealth)
-	authNote      map[string]string // host → the line for its last login check that got no answer (setAuthNote)
-	accounts      map[string]string // host name → the address of the account its last issue answer came for (sameAccount); in memory only
-	nowhere       time.Time         // when glab last said it is logged in to no host
-	authSem       chan struct{}     // held while a `glab auth status` runs: one at a time
-	authGen       map[string]uint64 // host → its logouts so far (stampLocked)
-	authAll       uint64            // times glab said it is logged in nowhere, or authGen was emptied
-	authWaiting   int               // host checks waiting for authSem; tests read it
+	hostHealth    map[string]string          // host → the line for its last failed call (setHostHealth)
+	authNote      map[string]string          // host → the line for its last login check that got no answer (setAuthNote)
+	accounts      map[string]string          // host name → the address of the account its last issue answer came for (sameAccount); in memory only
+	routes        map[string]verified        // site and mount → the route an issue answer showed to reach them, and in which login generation (routeSeen); in memory only
+	pinRoom       map[string]int             // host → the most its calls' pins may add, once GitLab refused one as too complex (lowerPinRoom); for the run
+	pinServed     map[model.ForgeRepo]uint64 // project → the turn it was last given pins (pinTurns then); the least recent goes first (fitPins)
+	pinTurns      uint64                     // turns given so far
+	pinFrom       map[model.ForgeRepo]int    // project → the pin its next turn starts at (fitPins)
+	nowhere       time.Time                  // when glab last said it is logged in to no host
+	authSem       chan struct{}              // held while a `glab auth status` runs: one at a time
+	authGen       map[string]uint64          // host → its logouts so far (stampLocked)
+	authAll       uint64                     // times glab said it is logged in nowhere, or authGen was emptied
+	authWaiting   int                        // host checks waiting for authSem; tests read it
 	probed        time.Time
 	probe         Status
 	binMu         sync.Mutex // held while glab's path is looked up and kept
@@ -319,6 +327,10 @@ func New(opts Options) *Provider {
 		hostHealth: map[string]string{},
 		authNote:   map[string]string{},
 		accounts:   map[string]string{},
+		routes:     map[string]verified{},
+		pinRoom:    map[string]int{},
+		pinServed:  map[model.ForgeRepo]uint64{},
+		pinFrom:    map[model.ForgeRepo]int{},
 		authSem:    make(chan struct{}, 1),
 		admitCh:    make(chan struct{}, 1),
 		authGen:    map[string]uint64{},
@@ -338,9 +350,18 @@ func (p *Provider) glab() string {
 }
 
 func (p *Provider) exec(ctx context.Context, args ...string) ([]byte, error) {
+	return p.execEnv(ctx, nil, args...)
+}
+
+// execEnv is exec with env added to glab's environment (glabEnv): a call
+// whose route is pinned (glabRoute.env).
+func (p *Provider) execEnv(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	bin := p.glab()
 	if bin == "" {
 		return nil, errNoGlab
+	}
+	if p.runEnv != nil {
+		return p.runEnv(ctx, env, bin, args...)
 	}
 	run := p.run
 	if run == nil {
@@ -348,7 +369,7 @@ func (p *Provider) exec(ctx context.Context, args ...string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		run = runner.Clean(p.timeout, glabDir, glabEnv(acct, os.LookupEnv))
+		run = runner.Clean(p.timeout, glabDir, append(glabEnv(acct, os.LookupEnv), env...))
 	}
 	return run(ctx, bin, args...)
 }
@@ -502,7 +523,15 @@ func (p *Provider) host(ctx context.Context, host string) (hostAnswer, error) {
 		// Not a path any address can carry: such a host gets no lookups.
 		return hostAnswer{}, p.noAnswer(ctx, host, errors.New("unreadable subfolder"), "unreadable subfolder in glab's config")
 	}
-	return p.keepYes(host, hostAnswer{at: p.now(), known: true, subfolder: sub}, st)
+	// A route glab's config cannot be read for leaves the login as it is:
+	// the issue lister then lists unpinned (readRoute), and Leftovers,
+	// whose calls name their address, asks nothing there (#188 final
+	// check: 7).
+	route, err := p.readRoute(ctx, host)
+	if err != nil && gaveUp(ctx, err) {
+		return hostAnswer{}, p.noAnswer(ctx, host, err, "")
+	}
+	return p.keepYes(host, hostAnswer{at: p.now(), known: true, subfolder: sub, api: route.site(), apiUnread: err != nil}, st)
 }
 
 // validSubfolder: glab's subfolder setting as a run of path segments ("gitlab",
@@ -696,6 +725,13 @@ func (p *Provider) keepYes(host string, h hostAnswer, st authStamp) (hostAnswer,
 			return cur, nil
 		}
 		return hostAnswer{}, fmt.Errorf("%w: the login changed during the check", errNoAnswer)
+	}
+	if old := p.hosts[host]; old.known && !old.apiUnread && old.api != h.api {
+		// glab now sends the host's calls to another address, or one its
+		// config no longer shows: a look still under way asked the old one,
+		// so this is a new login for it. After an unread route no look
+		// asked any.
+		p.newLoginLocked(host)
 	}
 	if len(p.hosts) > 256 {
 		clear(p.hosts)

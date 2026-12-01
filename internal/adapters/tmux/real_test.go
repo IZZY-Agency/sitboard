@@ -17,14 +17,14 @@ import (
 )
 
 // TestRealTmux drives a real tmux server of its own, on a private socket in a
-// temporary folder, with clients attached through script(1). It runs only on
-// Linux with tmux and script installed: `make test-tmux-linux` runs it in a
-// container. It never touches another tmux server, and works from inside a
+// temporary folder, with clients attached through script(1). It runs on Linux
+// and macOS with tmux and script installed (`make test-tmux-linux` also runs
+// it in a container) and skips where either is missing. It never touches another tmux server, and works from inside a
 // tmux pane too: TMUX and TMUX_PANE are taken out of its tmux commands'
 // environment, or tmux would refuse to attach a nested client.
 func TestRealTmux(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("needs Linux script(1)")
+	if scriptAttach(context.Background(), "", "") == nil {
+		t.Skip("no known script(1) call on " + runtime.GOOS)
 	}
 	for _, bin := range []string{"tmux", "script"} {
 		if _, err := exec.LookPath(bin); err != nil {
@@ -37,24 +37,38 @@ func TestRealTmux(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "s")
+	// The server's cleanup comes before the first command that can start it.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		kill := exec.CommandContext(ctx, "tmux", "-N", "-f", "/dev/null", "-S", sock, "kill-server")
+		kill.Env, kill.WaitDelay = fixtureEnv(), 2*time.Second
+		_ = kill.Run()
+	})
+	serverUp := false
 	tm := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("tmux", append([]string{"-f", "/dev/null", "-S", sock}, args...)...)
-		cmd.Env = outsideTmux()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// -N: no command starts a server, but the first one that creates it.
+		pre := []string{"-f", "/dev/null", "-S", sock}
+		if serverUp {
+			pre = append([]string{"-N"}, pre...)
+		}
+		cmd := exec.CommandContext(ctx, "tmux", append(pre, args...)...)
+		cmd.Env, cmd.WaitDelay = fixtureEnv(), 2*time.Second
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("tmux %q: %v %s", args, err, out)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	tm("new-session", "-d", "-s", "one", "-x", "80", "-y", "24")
-	t.Cleanup(func() {
-		kill := exec.Command("tmux", "-S", sock, "kill-server")
-		kill.Env = outsideTmux()
-		_ = kill.Run()
-	})
-	tm("new-session", "-d", "-s", "two", "-x", "80", "-y", "24")
-	tm("new-window", "-t", "two")
+	// Every pane runs a plain long-lived command: no login shell, no startup file.
+	const idle = "sleep 600"
+	tm("new-session", "-d", "-s", "one", "-x", "80", "-y", "24", idle)
+	serverUp = true
+	tm("new-session", "-d", "-s", "two", "-x", "80", "-y", "24", idle)
+	tm("new-window", "-t", "two", idle)
 	ttys := map[string]string{"%999": "/dev/pts/999"} // pane id → its terminal
 	paneOf := func(where string) string {
 		t.Helper()
@@ -68,13 +82,14 @@ func TestRealTmux(t *testing.T) {
 	attach := func(session string) {
 		t.Helper()
 		before := len(clients(tm))
-		cmd := exec.Command("script", "-qfc", "tmux -S "+sock+" attach -t "+session, "/dev/null")
-		cmd.Env = append(outsideTmux(), "TERM=xterm-256color")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute) // the client's lifetime is bounded
+		cmd := scriptAttach(ctx, sock, session)
+		cmd.Env, cmd.WaitDelay = append(fixtureEnv(), "TERM=xterm-256color"), 2*time.Second
 		in, _ := cmd.StdinPipe() // kept open: script ends at end of input
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = in.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		t.Cleanup(func() { _ = in.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait(); cancel() })
 		waitFor(t, func() bool { return len(clients(tm)) > before })
 		time.Sleep(1100 * time.Millisecond) // client_activity has a one-second resolution
 	}
@@ -116,7 +131,7 @@ func TestRealTmux(t *testing.T) {
 	}
 
 	// A session no client shows: the most recently active client moves.
-	tm("new-session", "-d", "-s", "three")
+	tm("new-session", "-d", "-s", "three", idle)
 	paneThree := paneOf("three:0")
 	if err := jump(paneThree); err != nil {
 		t.Fatal(err)
@@ -147,6 +162,26 @@ func TestRealTmux(t *testing.T) {
 	}
 	if got := clients(tm); !hasView(got, "twin", paneTwo1) || !hasView(got, "one", paneOne) || !hasView(got, "three", paneThree) {
 		t.Fatalf("grouped: after the jump to %s: %q", paneTwo1, got)
+	}
+
+	// A start (#34): a new window, in the session of a client, in the
+	// folder, running the command (a probe standing in for the launcher),
+	// not tmux's default-command.
+	folder := t.TempDir()
+	probe, out := writeProbe(t, dir)
+	tm("set", "-g", "default-command", "printf default-ran > "+out+".default")
+	if !a.Ready(context.Background(), sock) {
+		t.Fatal("not ready with clients attached")
+	}
+	if got, err := a.Open(context.Background(), source.OpenRequest{Folder: folder, Name: "issue-7", Command: []string{probe, "start", "0123456789abcdef0123456789abcdef"}, Socket: sock}); got != source.Opened || err != nil {
+		t.Fatalf("Open = %v, %v", got, err)
+	}
+	waitFor(t, func() bool { b, _ := os.ReadFile(out); return len(b) > 0 })
+	if b, _ := os.ReadFile(out); string(b) != folder+"|start|0123456789abcdef0123456789abcdef" {
+		t.Fatalf("the window ran %q", b)
+	}
+	if _, err := os.Stat(out + ".default"); err == nil {
+		t.Fatal("tmux's default-command ran")
 	}
 
 	if err := jump("%999"); !errors.Is(err, source.ErrUnknownTerminal) {
@@ -189,4 +224,11 @@ func waitFor(t *testing.T, ok func() bool) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("timed out")
+}
+
+// fixtureEnv is outsideTmux with SHELL set to /bin/sh: the tmux server takes
+// its default shell from it, and the owner's own shell would read its startup
+// files for every pane.
+func fixtureEnv() []string {
+	return append(slices.DeleteFunc(outsideTmux(), func(e string) bool { return strings.HasPrefix(e, "SHELL=") }), "SHELL=/bin/sh")
 }

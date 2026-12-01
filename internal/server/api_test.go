@@ -221,17 +221,29 @@ func TestIssuesEndpointIsAGet(t *testing.T) {
 // cannot reach the page unnamed.
 func TestEveryDataPathSaysWhatItSends(t *testing.T) {
 	h := newHarness()
+	// The POST paths that send data, each with a request it accepts.
+	posts := map[string]func() (*harness, string){
+		contract.PathIssueStart: func() (*harness, string) {
+			return newStartHarness(t).harness, startBody(34, "claude", "default", "copy")
+		},
+	}
 	for path, rt := range routes(Options{}) {
+		post, isPost := posts[path]
 		switch {
 		case rt.method == http.MethodGet && rt.sends == nil:
 			t.Errorf("%s: a GET path that does not say what it sends", path)
-		case rt.method != http.MethodGet && rt.sends != nil:
-			t.Errorf("%s: a %s path that says it sends data", path, rt.method)
+		case rt.method != http.MethodGet && rt.sends != nil && !isPost:
+			t.Errorf("%s: a %s path that says it sends data and that this test does not call", path, rt.method)
+			continue
 		}
 		if rt.sends == nil || path == contract.PathEvents { // the stream: TestEventsSendSnapshotOnChange
 			continue
 		}
 		w := h.do(req(http.MethodGet, path, ""))
+		if isPost {
+			ph, body := post()
+			w = ph.do(req(rt.method, path, body))
+		}
 		wantStatus(t, w, http.StatusOK)
 		dec := json.NewDecoder(strings.NewReader(w.Body.String()))
 		dec.DisallowUnknownFields()

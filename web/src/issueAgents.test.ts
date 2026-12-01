@@ -10,7 +10,7 @@ import { card, project, snapshot } from './test/fixtures';
 import { feedOf, recordActions, render, settle, text } from './test/render';
 import type { ActionResult } from './data/actions';
 import { createActions } from './data/actions';
-import type { Card, Issues, IssuesSummary, OpenIssue, Project, RepoIssues, Snapshot } from './contract.gen';
+import type { Card, IssuePinRequest, Issues, IssuesSummary, OpenIssue, Project, RepoIssues, Snapshot } from './contract.gen';
 import { agentTags, knownNoAgent, pinKey, readIssues, withPins, type IssuesClient, type IssuesLoad, type ProjectNoAgent } from './data/issues';
 
 let r: ReturnType<typeof render> | null = null;
@@ -71,21 +71,28 @@ const LIST: Issues = {
 };
 const READY: IssuesSummary = { state: 'ready', asOf: '2026-11-17T09:58:00Z', open: 15, rev: 1, noAgent: 3 };
 
-/** The list as a server that keeps pins (number -> pinned, alpha's repository) serves it. */
-function withServerPins(list: Issues, pins: ReadonlyMap<number, boolean>): Issues {
+/** A pin as the server tells it apart: the number, and whether it is the 0.6.0 one. */
+const pinId = (n: number, legacy = false) => `${n}${legacy ? '@0.6.0' : ''}`;
+
+/** The list as a server that keeps pins (pinId -> pinned, alpha's repository) serves it. */
+function withServerPins(list: Issues, pins: ReadonlyMap<string, boolean>): Issues {
   return {
     ...list,
     repos: list.repos.map((x) =>
       x.repo !== REPO_A
         ? x
-        : { ...x, issues: x.issues.map((y) => ({ ...y, pinned: pins.get(y.number) ?? y.pinned })), pinned: x.pinned.filter((y) => pins.get(y.number) !== false) },
+        : {
+            ...x,
+            issues: x.issues.map((y) => ({ ...y, pinned: pins.get(pinId(y.number)) ?? y.pinned })),
+            pinned: x.pinned.filter((y) => pins.get(pinId(y.number, y.legacy === true)) !== false),
+          },
     ),
   };
 }
 
 function app(s: Snapshot, list: Issues = LIST, answer: Partial<Record<'pinIssue', ActionResult>> = {}) {
   const loads: IssuesLoad[] = [];
-  const pins = new Map<number, boolean>(); // what the server keeps
+  const pins = new Map<string, boolean>(); // what the server keeps
   const c: IssuesClient = {
     async load() {
       const l: IssuesLoad = { ok: true, issues: withServerPins(list, pins) };
@@ -95,14 +102,16 @@ function app(s: Snapshot, list: Issues = LIST, answer: Partial<Record<'pinIssue'
   };
   const a = recordActions(answer);
   const send = a.actions.pinIssue;
+  const reqs: IssuePinRequest[] = [];
   a.actions.pinIssue = async (req) => {
+    reqs.push(req);
     const res = await send(req);
-    if (res.ok) pins.set(req.number, req.pinned);
+    if (res.ok) pins.set(pinId(req.number, req.legacy), req.pinned);
     return res;
   };
   const f = feedOf({ conn: 'live', snapshot: s });
   r = render(App, { feed: f.feed, actions: a.actions, issues: c });
-  return { calls: a.calls, loads, push: (next: Snapshot) => f.push({ conn: 'live', snapshot: next }), setList: (l: Issues) => (list = l) };
+  return { calls: a.calls, reqs, loads, push: (next: Snapshot) => f.push({ conn: 'live', snapshot: next }), setList: (l: Issues) => (list = l) };
 }
 const snap = (over: Partial<Snapshot> = {}, cards: Card[] = CARDS) => snapshot(cards, [PA, PB], { issues: READY, ...over });
 const panel = () => document.getElementById('issues-panel');
@@ -199,6 +208,11 @@ describe('reading the list', () => {
     );
     expect(l.repos[0].issues.filter((i) => i.pinned).map((i) => i.number)).toEqual([33]);
     expect(l.repos[0].pinned.map((i) => i.number)).toEqual([97]);
+    // A 0.6.0 pin of 97 beside its own pin: each press takes only its row.
+    const both: Issues = { ...LIST, repos: [{ ...a, pinned: [...a.pinned, { ...issue(97), title: '', pinned: true, legacy: true }] }] };
+    const legacyOf = (l: Issues) => l.repos[0].pinned.filter((i) => i.number === 97).map((i) => i.legacy === true);
+    expect(legacyOf(withPins(both, new Map([[pinKey(a, 97, true), false]])))).toEqual([false]);
+    expect(legacyOf(withPins(both, new Map([[pinKey(a, 97), false]])))).toEqual([true]);
   });
 });
 
@@ -291,8 +305,97 @@ describe('pinning', () => {
     row(48)!.querySelector<HTMLButtonElement>('.pin')!.click();
     await settle();
     expect(a.calls).toContainEqual(['pinIssue', `github|github.com|${REPO_A}#48`, 'true']);
+    expect(a.reqs.at(-1)?.key).toBe(keyOf(REPO_A)); // the key of the list it was pressed on (r1 F5)
     expect(row(48)!.querySelector('.pin')!.getAttribute('aria-pressed')).toBe('true');
     expect(numbers().slice(0, 2)).toEqual(['#48', '#5']);
+  });
+
+  // A pin sitboard 0.6.0 saved is a row of its own, number and link only,
+  // also beside a listed issue of the same number (r2 1, 2): an unpin names
+  // which of the two it is, and takes only that one.
+  describe('a 0.6.0 pin beside a listed issue of its number', () => {
+    const old = { ...issue(5), title: '', pinned: true, legacy: true };
+    const list = (): Issues => ({ ...LIST, repos: [{ ...LIST.repos[0], pinned: [...LIST.repos[0].pinned, old] }, LIST.repos[1]] });
+    const fives = () => rows().filter((li) => num(li) === '#5');
+    const star = (li: Element) => li.querySelector<HTMLButtonElement>('.pin')!;
+
+    it('shows both rows, each with its own star', async () => {
+      app(snap(), list());
+      await open();
+      expect(fives().map((li) => text(li.querySelector('.ttl')))).toEqual(['Sample issue 5', '']);
+      expect(fives().map((li) => star(li).getAttribute('aria-pressed'))).toEqual(['true', 'true']);
+      expect(new Set(fives().map((li) => star(li).dataset.pin)).size).toBe(2);
+    });
+
+    it('shows a 0.6.0 pin beside the same number pinned outside the list', async () => {
+      const both: Issues = { ...LIST, repos: [{ ...LIST.repos[0], pinned: [...LIST.repos[0].pinned, { ...issue(97), title: '', pinned: true, legacy: true }] }, LIST.repos[1]] };
+      app(snap(), both);
+      await open();
+      expect(rows().filter((li) => num(li) === '#97').length).toBe(2);
+    });
+
+    it('unpinning the 0.6.0 one names it and leaves the listed pin', async () => {
+      const a = app(snap(), list());
+      await open();
+      star(fives()[1]).click();
+      await settle();
+      expect(a.reqs.at(-1)).toMatchObject({ number: 5, pinned: false, legacy: true });
+      expect(fives().map((li) => text(li.querySelector('.ttl')))).toEqual(['Sample issue 5']);
+      expect(star(fives()[0]).getAttribute('aria-pressed')).toBe('true');
+    });
+
+    it('unpinning the listed one leaves the 0.6.0 row', async () => {
+      const a = app(snap(), list());
+      await open();
+      star(fives()[0]).click();
+      await settle();
+      expect(a.reqs.at(-1)).toMatchObject({ number: 5, pinned: false, legacy: false });
+      expect(fives().map((li) => [text(li.querySelector('.ttl')), star(li).getAttribute('aria-pressed')])).toEqual([
+        ['', 'true'],
+        ['Sample issue 5', 'false'],
+      ]);
+    });
+
+    it('a pressed unpin lays over its own row only, and each pin is a write of its own', async () => {
+      const sent: Array<[number, boolean]> = [];
+      const answers: Array<(r: ActionResult) => void> = [];
+      const actions = {
+        ...recordActions().actions,
+        pinIssue: (req: IssuePinRequest) => {
+          sent.push([req.number, req.legacy]);
+          return new Promise<ActionResult>((res) => answers.push(res));
+        },
+      };
+      const f = feedOf({ conn: 'live', snapshot: snap() });
+      r = render(App, { feed: f.feed, actions, issues: { load: async () => ({ ok: true, issues: list() }) } satisfies IssuesClient });
+      await open();
+      star(fives()[1]).click();
+      await settle();
+      // Not answered yet: the 0.6.0 row is gone, the listed pin stays.
+      expect(fives().map((li) => [text(li.querySelector('.ttl')), star(li).getAttribute('aria-pressed')])).toEqual([['Sample issue 5', 'true']]);
+      star(fives()[0]).click();
+      await settle();
+      expect(sent).toEqual([
+        [5, true],
+        [5, false],
+      ]);
+    });
+
+    it("focus never goes to the listed issue's star for the 0.6.0 row's, and Close of its notice leads back to it", async () => {
+      app(snap(), list(), { pinIssue: { ok: false, kind: 'failed', message: 'sitboard could not save it' } });
+      await open();
+      const key = `${keyOf(REPO_A)}#5@0.6.0`;
+      star(fives()[1]).focus();
+      star(fives()[1]).click();
+      await settle();
+      // Its row went and came back on the refusal: focus stays in the panel, as for any pin outside the list.
+      expect(document.activeElement).toBe(panel());
+      expect(fives().length).toBe(2);
+      panel()!.querySelector<HTMLButtonElement>('[data-action-notice] .close')!.click();
+      await settle();
+      expect((document.activeElement as HTMLElement).dataset.pin).toBe(key);
+      expect(document.activeElement!.closest('li')).toBe(fives()[1]);
+    });
   });
 
   it('takes the pin back and says why when the server refuses it', async () => {
@@ -314,7 +417,7 @@ describe('pinning', () => {
   });
 
   it('keeps the pin over a list read before the server accepted it, and hands it to the first list read after', async () => {
-    const pins = new Map<number, boolean>();
+    const pins = new Map<string, boolean>();
     let answer: (r: ActionResult) => void = () => {};
     const held: Array<() => void> = [];
     const actions = { ...recordActions().actions, pinIssue: () => new Promise<ActionResult>((res) => (answer = res)) };
@@ -337,7 +440,7 @@ describe('pinning', () => {
     f.push({ conn: 'live', snapshot: snap({ issues: { ...READY, rev: 2 } }) });
     await settle();
     expect(held).toHaveLength(1);
-    pins.set(48, true);
+    pins.set(pinId(48), true);
     answer({ ok: true });
     await settle();
     // ... answers the list without the pin: the pin stays shown.
@@ -349,7 +452,7 @@ describe('pinning', () => {
     held.shift()!();
     await settle();
     expect(pressed()).toBe('true');
-    pins.set(48, false); // another tab unpinned it
+    pins.set(pinId(48), false); // another tab unpinned it
     f.push({ conn: 'live', snapshot: snap({ issues: { ...READY, rev: 3 } }) });
     await settle();
     held.shift()!();
@@ -370,7 +473,7 @@ describe('pinning', () => {
 describe('review round 1', () => {
   it('sends one pin write per issue at a time, and only the latest press after it; a replaced press says nothing', async () => {
     const sent: boolean[] = [];
-    const kept = new Map<number, boolean>(); // what the server keeps
+    const kept = new Map<string, boolean>(); // what the server keeps
     const answers: Array<(r: ActionResult) => void> = [];
     const actions = {
       ...recordActions().actions,
@@ -395,7 +498,7 @@ describe('review round 1', () => {
     // The refused write was replaced by newer presses: no notice; the middle press is never sent.
     expect(document.querySelector('[data-action-notice]')).toBeNull();
     expect(sent).toEqual([true, true]);
-    kept.set(48, true);
+    kept.set(pinId(48), true);
     answers.shift()!({ ok: true });
     await settle();
     expect(star().getAttribute('aria-pressed')).toBe('true');
@@ -532,7 +635,7 @@ describe('the pin request', () => {
     }) as unknown as typeof fetch;
     return { calls, actions: createActions(fetchFn) };
   }
-  const req = { forge: 'github', host: 'github.com', repo: REPO_A, number: 48, pinned: true } as const;
+  const req = { forge: 'github', host: 'github.com', repo: REPO_A, key: keyOf(REPO_A), number: 48, pinned: true, legacy: false } as const;
 
   it('posts exactly the issue and the pin', async () => {
     const r = recorder(204);
@@ -541,11 +644,15 @@ describe('the pin request', () => {
     expect(r.calls[0].init.method).toBe('POST');
     expect(r.calls[0].init.credentials).toBe('same-origin');
     expect(JSON.parse(r.calls[0].init.body as string)).toEqual(req);
+    await r.actions.pinIssue({ ...req, pinned: false, legacy: true });
+    expect(JSON.parse(r.calls[1].init.body as string)).toEqual({ ...req, pinned: false, legacy: true });
   });
 
   it('words the refusals as the other actions do', async () => {
     expect(await recorder(400, 'bad repository\n').actions.pinIssue(req)).toEqual({ ok: false, kind: 'failed', message: 'sitboard did not accept this issue', final: true });
     expect(await recorder(409, 'too many issues are pinned\n').actions.pinIssue(req)).toEqual({ ok: false, kind: 'failed', message: 'too many issues are pinned already', final: true });
+    // Pressed on a list the server no longer serves (a GitLab mount changed since): not sent again as it was.
+    expect(await recorder(409, 'the issue list changed\n').actions.pinIssue(req)).toEqual({ ok: false, kind: 'failed', message: 'the issue list changed: press it again on the new list', final: true });
     expect(await recorder(404).actions.pinIssue(req)).toEqual({ ok: false, kind: 'failed', message: 'its repository is no longer on the board', final: true });
     expect(await recorder(500).actions.pinIssue(req)).toEqual({ ok: false, kind: 'failed', message: 'sitboard could not save it' });
     expect(await recorder(403).actions.pinIssue(req)).toEqual({ ok: false, kind: 'unauthorized' });

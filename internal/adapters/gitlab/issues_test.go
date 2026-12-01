@@ -74,7 +74,7 @@ func TestOpenIssuesReadsTheAnswer(t *testing.T) {
 		`{"webUrl":"https://example.com/`+off+`","issuesEnabled":false,"issues":null}`,
 	))
 	repos := []model.ForgeRepo{glRepo(selfHosted, project), glRepo(selfHosted, other), glRepo(selfHosted, gone), glRepo(selfHosted, off)}
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,20 +119,20 @@ func TestOpenIssuesReadsTheAnswer(t *testing.T) {
 func TestOpenIssuesAsksOnlyCheckedHosts(t *testing.T) {
 	p, f, _ := newAdapter(t, Options{})
 	ctx := context.Background()
-	if _, err := p.OpenIssues(ctx, []model.ForgeRepo{glRepo("other.example.com", project)}); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 0 {
+	if _, err := p.OpenIssues(ctx, []model.ForgeRepo{glRepo("other.example.com", project)}, nil); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 0 {
 		t.Fatalf("a host never checked is not asked: %v, %d calls", err, f.count("graphql"))
 	}
 	p.mu.Lock()
 	p.hosts["other.example.com"] = hostAnswer{at: p.now()}
 	p.mu.Unlock()
-	if _, err := p.OpenIssues(ctx, []model.ForgeRepo{glRepo("other.example.com", project)}); !errors.Is(err, source.ErrNotLoggedIn) || f.count("graphql") != 0 {
+	if _, err := p.OpenIssues(ctx, []model.ForgeRepo{glRepo("other.example.com", project)}, nil); !errors.Is(err, source.ErrNotLoggedIn) || f.count("graphql") != 0 {
 		t.Fatalf("a host glab has no login for is not asked: %v, %d calls", err, f.count("graphql"))
 	}
 	if f.count("auth") != 0 {
 		t.Fatal("the lister never checks a login itself")
 	}
 	gh := model.ForgeRepo{Forge: model.ForgeGitHub, Host: model.GitHubHost, Path: project}
-	if got, err := p.OpenIssues(ctx, []model.ForgeRepo{gh}); err != nil || got != nil || f.count("graphql") != 0 {
+	if got, err := p.OpenIssues(ctx, []model.ForgeRepo{gh}, nil); err != nil || got != nil || f.count("graphql") != 0 {
 		t.Fatalf("a GitHub repository is left out: %v %v", got, err)
 	}
 }
@@ -142,7 +142,7 @@ func TestOpenIssuesOffRunsNoGlab(t *testing.T) {
 	p.mu.Lock()
 	p.hosts[selfHosted] = hostAnswer{at: p.now(), known: true}
 	p.mu.Unlock()
-	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}); got != nil || err != nil || len(f.calls) != 0 {
+	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil); got != nil || err != nil || len(f.calls) != 0 {
 		t.Fatalf("off: no glab at all: %v %v %q", got, err, f.calls)
 	}
 }
@@ -153,7 +153,7 @@ func TestOpenIssuesUnderASubfolder(t *testing.T) {
 	p.hosts[selfHosted] = hostAnswer{at: p.now(), known: true, subfolder: "gitlab"}
 	p.mu.Unlock()
 	f.graphql = ok(issuesAnswer(issuesProject(selfHosted+"/gitlab/"+project, 1, issueNode(3, "Under a mount"))))
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, "gitlab/"+project), glRepo(selfHosted, project)})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, "gitlab/"+project), glRepo(selfHosted, project)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestOpenIssuesOnAWebPortTakesOnlyThatAddress(t *testing.T) {
 		issuesProject(selfHosted+"/example-org/two", 1, issueNode(2, "Default port")),
 		`{"issuesEnabled":true,"issues":{"count":1,"nodes":[`+issueNode(3, "No address")+`]}}`,
 	))
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestOpenIssuesTakesThePathInAnotherCase(t *testing.T) {
 		issuesProject("other.example.com/example-org/two", 1, issueNode(2, "Other host")),
 		`{"webUrl":"https://example.com/example-org/three?x=1","issuesEnabled":true,"issues":{"count":0,"nodes":[]}}`,
 	))
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project), glRepo(selfHosted, "example-org/two"), glRepo(selfHosted, "example-org/three")})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project), glRepo(selfHosted, "example-org/two"), glRepo(selfHosted, "example-org/three")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestOpenIssuesAsksEightProjectsACall(t *testing.T) {
 	for i := range 9 {
 		repos = append(repos, glRepo(selfHosted, fmt.Sprintf("example-org/repo-%02d", i)))
 	}
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if err != nil || len(got) != 9 {
 		t.Fatalf("%d answered, %v", len(got), err)
 	}
@@ -244,7 +244,7 @@ func TestOpenIssuesKeepsTheProjectsThatAnswered(t *testing.T) {
 	f.graphql = func([]string) ([]byte, error) {
 		return nil, &runner.ExitError{Code: 1, Stdout: []byte(body), Stderr: []byte("glab: something failed\n")}
 	}
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project), glRepo(selfHosted, "example-org/two")})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project), glRepo(selfHosted, "example-org/two")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestOpenIssuesKeepsTheProjectsThatAnswered(t *testing.T) {
 
 	// An error that names no project may concern any: none is taken.
 	f.graphql = ok([]byte(`{"errors":[{"message":"boom"}],"data":{"p0":null}}`))
-	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}); err == nil || len(got) != 0 {
+	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil); err == nil || len(got) != 0 {
 		t.Fatalf("an error naming no project: %+v %v", got, err)
 	}
 }
@@ -268,10 +268,10 @@ func TestOpenIssuesRateLimitBacksOff(t *testing.T) {
 		return nil, &runner.ExitError{Code: 1, Stderr: []byte("glab: 429 Too Many Requests (HTTP 429)\n")}
 	}
 	repos := []model.ForgeRepo{glRepo(selfHosted, project)}
-	if _, err := p.OpenIssues(context.Background(), repos); !errors.Is(err, source.ErrRateLimited) {
+	if _, err := p.OpenIssues(context.Background(), repos, nil); !errors.Is(err, source.ErrRateLimited) {
 		t.Fatalf("a 429 is a rate limit: %v", err)
 	}
-	if _, err := p.OpenIssues(context.Background(), repos); !errors.Is(err, source.ErrRateLimited) || f.count("graphql") != 1 {
+	if _, err := p.OpenIssues(context.Background(), repos, nil); !errors.Is(err, source.ErrRateLimited) || f.count("graphql") != 1 {
 		t.Fatalf("the host is left alone while its backoff runs: %v, %d calls", err, f.count("graphql"))
 	}
 	if _, err := p.Lookup(context.Background(), selfHosted, project, []int{1}, nil); !errors.Is(err, source.ErrRateLimited) || f.count("graphql") != 1 {
@@ -279,7 +279,7 @@ func TestOpenIssuesRateLimitBacksOff(t *testing.T) {
 	}
 	c.add(rateLimitBackoff)
 	f.graphql = ok(issuesAnswer(issuesProject(selfHosted+"/"+project, 0)))
-	if _, err := p.OpenIssues(context.Background(), repos); err != nil || f.count("graphql") != 2 {
+	if _, err := p.OpenIssues(context.Background(), repos, nil); err != nil || f.count("graphql") != 2 {
 		t.Fatalf("asked again after the backoff: %v", err)
 	}
 }
@@ -289,7 +289,7 @@ func TestOpenIssuesLoginRefusedDropsTheHost(t *testing.T) {
 	f.graphql = func([]string) ([]byte, error) {
 		return nil, &runner.ExitError{Code: 1, Stderr: []byte("glab: 401 Unauthorized (HTTP 401)\n")}
 	}
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil)
 	if !errors.Is(err, source.ErrNotLoggedIn) || got != nil {
 		t.Fatalf("a refused login is not logged in, with no rows: %v %v", got, err)
 	}
@@ -307,7 +307,7 @@ func TestOpenIssuesDropsAnAnswerReadAcrossALogout(t *testing.T) {
 		p.loggedOut(selfHosted) // another lookup found the login gone meanwhile
 		return issuesAnswer(issuesProject(selfHosted+"/"+project, 1, issueNode(1, "Read with a login that went"))), nil
 	}
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil)
 	if len(got) != 0 {
 		t.Fatalf("nothing read across a logout is passed on: %+v %v", got, err)
 	}
@@ -318,7 +318,7 @@ func TestOpenIssuesAnotherFailureLeavesTheProjectsOut(t *testing.T) {
 	f.graphql = func([]string) ([]byte, error) {
 		return nil, &runner.ExitError{Code: 1, Stderr: []byte("glab: 500 Internal Server Error (HTTP 500)\n")}
 	}
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil)
 	if err == nil || errors.Is(err, source.ErrNotLoggedIn) || errors.Is(err, source.ErrRateLimited) || len(got) != 0 {
 		t.Fatalf("a failure answers nothing, and is neither a logout nor a limit: %v %v", got, err)
 	}
@@ -331,7 +331,7 @@ func TestOpenIssuesAnotherFailureLeavesTheProjectsOut(t *testing.T) {
 }
 
 func TestOpenIssuesQueryStaysSmall(t *testing.T) {
-	q := buildIssuesQuery(issueReposPerCall)
+	q := buildIssuesQuery(make([]issueAsk, issueReposPerCall))
 	if len(q) > 10000 {
 		t.Fatalf("GitLab takes at most 10,000 characters a query: %d", len(q))
 	}
@@ -366,13 +366,13 @@ func TestOpenIssuesReadsGitLabsRealAnswer(t *testing.T) {
 	}
 	p, f, _ := newAdapter(t, Options{})
 	f.graphql = ok(anon)
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if err != nil || len(got) != 3 || slices.ContainsFunc(got, func(r model.RepoIssues) bool { return r.Repo.Path == "example-org/gone-repo" }) {
 		t.Fatalf("anonymous: the null project is no answer: %+v %v", got, err)
 	}
 	p, f, _ = newAdapter(t, Options{})
 	f.graphql = ok([]byte(strings.Replace(string(anon), `"currentUser": null,`, `"currentUser": `+sampleUser+`,`, 1)))
-	got, err = p.OpenIssues(context.Background(), repos)
+	got, err = p.OpenIssues(context.Background(), repos, nil)
 	if err != nil || len(got) != 4 {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -416,11 +416,11 @@ func TestOpenIssuesARefusedTokenSendsTheHostToItsLoginCheck(t *testing.T) {
 		f.graphql = func([]string) ([]byte, error) {
 			return nil, &runner.ExitError{Code: 1, Stdout: []byte(`{"errors":[{"message":"Invalid token"}]}`), Stderr: []byte("glab: Invalid token\n")}
 		}
-		got, err := p.OpenIssues(ctx, repos)
+		got, err := p.OpenIssues(ctx, repos, nil)
 		if got != nil || !errors.Is(err, source.ErrTokenRefused) || !errors.Is(err, source.ErrNotChecked) || errors.Is(err, source.ErrNotLoggedIn) {
 			t.Fatalf("a refused token: no rows, not checked: %v %v", got, err)
 		}
-		if _, err := p.OpenIssues(ctx, repos); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 1 {
+		if _, err := p.OpenIssues(ctx, repos, nil); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 1 {
 			t.Fatalf("nothing more is asked before a login check: %v, %d calls", err, f.count("graphql"))
 		}
 		return p, &Source{p: p}, f
@@ -432,7 +432,7 @@ func TestOpenIssuesARefusedTokenSendsTheHostToItsLoginCheck(t *testing.T) {
 		if err := s.Host(ctx, selfHosted); !errors.Is(err, source.ErrNotLoggedIn) || f.count("auth") != 1 {
 			t.Fatalf("the check runs glab auth status afresh and hears the 401: %v, %d auth calls", err, f.count("auth"))
 		}
-		if _, err := p.OpenIssues(ctx, repos); !errors.Is(err, source.ErrNotLoggedIn) || f.count("graphql") != 1 {
+		if _, err := p.OpenIssues(ctx, repos, nil); !errors.Is(err, source.ErrNotLoggedIn) || f.count("graphql") != 1 {
 			t.Fatalf("the host is known to have no login: %v, %d calls", err, f.count("graphql"))
 		}
 		if err := s.Host(ctx, selfHosted); !errors.Is(err, source.ErrNotLoggedIn) || f.count("auth") != 1 {
@@ -454,7 +454,7 @@ func TestOpenIssuesARefusedTokenSendsTheHostToItsLoginCheck(t *testing.T) {
 				if err := s.Host(ctx, selfHosted); err == nil || errors.Is(err, source.ErrNotLoggedIn) {
 					t.Fatalf("an inconclusive check is no answer, not a definite no: %v", err)
 				}
-				if _, err := p.OpenIssues(ctx, repos); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 1 {
+				if _, err := p.OpenIssues(ctx, repos, nil); !errors.Is(err, source.ErrNotChecked) || f.count("graphql") != 1 {
 					t.Fatalf("the yes stays dropped: %v, %d calls", err, f.count("graphql"))
 				}
 			}
@@ -466,7 +466,7 @@ func TestOpenIssuesARefusedTokenSendsTheHostToItsLoginCheck(t *testing.T) {
 			if err := s.Host(ctx, selfHosted); err != nil {
 				t.Fatalf("a check that says yes: %v", err)
 			}
-			if got, err := p.OpenIssues(ctx, repos); err != nil || len(got) != 1 {
+			if got, err := p.OpenIssues(ctx, repos, nil); err != nil || len(got) != 1 {
 				t.Fatalf("asked again after the yes: %+v %v", got, err)
 			}
 		})
@@ -506,7 +506,7 @@ func TestOpenIssuesChecksTheLoginBeforeEveryCall(t *testing.T) {
 			c.change(p, clk)
 			return answer(args), nil
 		}
-		got, err := p.OpenIssues(context.Background(), repos)
+		got, err := p.OpenIssues(context.Background(), repos, nil)
 		if f.count("graphql") != 1 || !errors.Is(err, c.want) {
 			t.Errorf("%s: %d calls, %v", c.name, f.count("graphql"), err)
 		}
@@ -552,7 +552,7 @@ func TestOpenIssuesANullProjectIsNotFoundOnlyOnAVerifiedRoute(t *testing.T) {
 			path = c.sub + "/" + project
 		}
 		f.graphql = ok(issuesAnswerAs(c.user, `null`))
-		got, _ := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(c.site, path)})
+		got, _ := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(c.site, path)}, nil)
 		switch {
 		case c.found && (len(got) != 1 || got[0].State != model.RepoIssuesNotFound):
 			t.Errorf("%s: not found: %+v", c.name, got)
@@ -566,7 +566,7 @@ func TestOpenIssuesANullProjectIsNotFoundOnlyOnAVerifiedRoute(t *testing.T) {
 	// A project GitLab answered needs no route: its own address is checked.
 	p, f, _ := newAdapter(t, Options{})
 	f.graphql = ok(issuesAnswerAs(`null`, issuesProject(selfHosted+"/"+project, 1, issueNode(1, "Shown"))))
-	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}); err != nil || len(got) != 1 || got[0].State != model.RepoIssuesOK {
+	if got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil); err != nil || len(got) != 1 || got[0].State != model.RepoIssuesOK {
 		t.Fatalf("an answered project, anonymously: %+v %v", got, err)
 	}
 }
@@ -589,7 +589,7 @@ func TestOpenIssuesAddressCheckIsStrictOnTheMountAndTheLetters(t *testing.T) {
 	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{
 		glRepo(selfHosted, "gitlab/example-org/repo-a"), glRepo(selfHosted, kit),
 		glRepo(selfHosted, "gitlab/example-org/repo-c"), glRepo(selfHosted, "gitlab/example-org/repo-d"),
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +614,7 @@ func TestOpenIssuesAnAnswerWithoutCountOrListIsNoAnswer(t *testing.T) {
 	for i := range 5 {
 		repos = append(repos, glRepo(selfHosted, fmt.Sprintf("example-org/repo-%d", i)))
 	}
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if err != nil || len(got) != 1 || got[0].Repo.Path != "example-org/repo-4" || got[0].State != model.RepoIssuesOK {
 		t.Fatalf("only the whole answer counts: %+v %v", got, err)
 	}
@@ -629,7 +629,7 @@ func TestOpenIssuesAHostThatTimesOutIsNotAskedFurther(t *testing.T) {
 	for i := range 20 {
 		repos = append(repos, glRepo(selfHosted, fmt.Sprintf("example-org/repo-%02d", i)))
 	}
-	if _, err := p.OpenIssues(context.Background(), repos); err == nil || f.count("graphql") != 1 {
+	if _, err := p.OpenIssues(context.Background(), repos, nil); err == nil || f.count("graphql") != 1 {
 		t.Fatalf("one call for a host that does not answer: %v, %d calls", err, f.count("graphql"))
 	}
 }
@@ -664,7 +664,7 @@ func TestOpenIssuesAChangeRecordedAsTheCallStartsKeepsThePathIn(t *testing.T) {
 		}
 		done := make(chan answer, 1)
 		go func() {
-			got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)})
+			got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{glRepo(selfHosted, project)}, nil)
 			done <- answer{got, err}
 		}()
 		<-paused // past the look's own check, before the process starts

@@ -70,14 +70,22 @@ function readIssue(raw: unknown): OpenIssue | null {
   return out;
 }
 
-/** A pinned issue outside the listed ones: pinned, with its state when the forge gave one. */
+/**
+ * A pinned issue outside the listed ones: pinned, with its state when the
+ * forge gave one, and legacy when it is a pin sitboard 0.6.0 saved (a row of
+ * its own, also beside a listed issue of its number).
+ */
 function readPinned(raw: unknown): OpenIssue | null {
   const out = readIssue(raw);
   if (!out || !isObj(raw)) return null;
   out.pinned = true;
   if (OpenIssueStateValues.includes(raw.state as OpenIssue['state'] & string)) out.state = raw.state as OpenIssue['state'];
+  if (raw.legacy === true) out.legacy = true;
   return out;
 }
+
+/** Which pin a row is: its number, and whether it is the 0.6.0 one. */
+const pinIdOf = (i: OpenIssue): string => `${i.number}${i.legacy === true ? '@0.6.0' : ''}`;
 
 function readRepo(raw: unknown): RepoIssues | null {
   if (!isObj(raw) || !ForgeValues.includes(raw.forge as Forge) || raw.forge === '') return null;
@@ -85,10 +93,11 @@ function readRepo(raw: unknown): RepoIssues | null {
   const repo = str(raw.repo);
   if (!repo) return null;
   const issues = Array.isArray(raw.issues) ? raw.issues.map(readIssue).filter((i): i is OpenIssue => i !== null) : [];
-  // A pinned row the list already has is shown once, as the listed row.
-  const listed = new Set(issues.map((i) => i.number));
+  // A pinned row the list already has is shown once, as the listed row; a
+  // 0.6.0 one is another pin, so it stays.
+  const listed = new Set(issues.map(pinIdOf));
   const pinned = Array.isArray(raw.pinned)
-    ? raw.pinned.map(readPinned).filter((i): i is OpenIssue => i !== null && !listed.has(i.number))
+    ? raw.pinned.map(readPinned).filter((i): i is OpenIssue => i !== null && !listed.has(pinIdOf(i)))
     : [];
   return {
     forge: raw.forge as Forge,
@@ -98,7 +107,7 @@ function readRepo(raw: unknown): RepoIssues | null {
     state: raw.state as RepoIssues['state'],
     open: Math.max(count(raw.open), issues.length),
     issues,
-    pinned: pinned.filter((i, n) => pinned.findIndex((j) => j.number === i.number) === n),
+    pinned: pinned.filter((i, n) => pinned.findIndex((j) => pinIdOf(j) === pinIdOf(i)) === n),
   };
 }
 
@@ -271,10 +280,11 @@ export function judged(is: OpenIssue): boolean {
 /**
  * One issue of one repository, as the page keeps a pin it pressed: the
  * server's key of the repository (RepoIssues.key, compared whole) and the
- * number.
+ * number, marked when it is the pin sitboard 0.6.0 saved (OpenIssue.legacy),
+ * a pin of its own.
  */
-export function pinKey(r: { key: string }, n: number): string {
-  return `${r.key}#${n}`;
+export function pinKey(r: { key: string }, n: number, legacy = false): string {
+  return `${r.key}#${n}${legacy ? '@0.6.0' : ''}`;
 }
 
 /**
@@ -292,7 +302,7 @@ export function withPins(list: Issues, pins: ReadonlyMap<string, boolean>): Issu
         const p = pins.get(pinKey(r, i.number));
         return p === undefined || p === i.pinned ? i : { ...i, pinned: p };
       }),
-      pinned: r.pinned.filter((i) => pins.get(pinKey(r, i.number)) !== false),
+      pinned: r.pinned.filter((i) => pins.get(pinKey(r, i.number, i.legacy === true)) !== false),
     })),
   };
 }

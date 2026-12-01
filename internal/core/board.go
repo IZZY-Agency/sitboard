@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,6 +42,9 @@ type Options struct {
 	Now        func() time.Time // the only clock the core reads; nil means time.Now
 	StaleAfter time.Duration    // a busy card with no activity for this long is stale
 	Roots      []string         // when set, only folders under these count
+	// Self is this sitboard binary's absolute path, which the remove command
+	// Leftovers offers names; "" offers none (plain git lines instead).
+	Self string
 }
 
 // publishEvery caps how often subscribers get a snapshot: at most four a
@@ -104,6 +108,9 @@ type Board struct {
 	leftoverBusy     bool                                 // a look is under way
 	leftoverSaw      map[model.PRRef]bool                 // the merged pull requests the board knew when the latest look started
 	leftoverScope    []string                             // leftoverScopeLocked when the latest look started
+	leftoverHosts    map[string]hostStamp                 // the GitLab sites the published list asked, at their stamps when its look started (leftoverCoverageLocked)
+	leftoverPRs      map[string][]model.PRRef             // the pull requests each session of the published list's look created, by card (sessionEvidenceLostLocked)
+	leftoverStale    bool                                 // the published list lost a GitLab site's coverage: the next look comes within a minute
 	issues           map[model.ForgeRepo]model.RepoIssues // the latest answer per repository (issues.go)
 	issuesTried      map[model.ForgeRepo]time.Time        // by issueKey: when each repository was last asked about
 	issuesDenied     map[model.ForgeRepo]uint64           // by issueKey: how many times a lookup found each repository gone (deniedLocked)
@@ -115,7 +122,7 @@ type Board struct {
 	issuesListAt     time.Time                            // when the list last changed (Issues.AsOf)
 	issuesRev        uint64                               // counts changes of the list
 	issueLinks       issueLinks                           // the cards on each issue, at the last rebuild (linkIssuesLocked)
-	issueNoAgent     map[string]int                       // by issueKey(r).Key(): listed rows with no link, at the last rebuild
+	issueNoAgent     map[string]int                       // by servedKeyLocked(r): listed rows with no link, at the last rebuild
 	issuesSeenServed string                               // what Issues serves, as noteServedLocked last counted it into issuesRev
 	issuesSeenPurge  uint64                               // issuesPurged as noteServedLocked last saw it
 	issuesPurged     uint64                               // the rev at which listed rows last went (IssuesSummary.Purged)
@@ -178,7 +185,8 @@ type view struct {
 	settings    []contract.GroupingSetting
 	leftovers   contract.LeftoversSummary // the latest leftovers list in numbers
 	spend       contract.SpendSummary
-	gitlabHosts []string // hosts of the GitLab merge requests and listed issues the board knows, sorted
+	gitlabHosts []string          // hosts of the GitLab merge requests and listed issues the board knows, sorted
+	gitlabGens  map[string]string // Snapshot.GitLabGenerations
 	issues      contract.IssuesSummary
 	issueRepos  []model.ForgeRepo // the published projects' repositories, as issues asks about them
 }
@@ -264,7 +272,7 @@ func New(opts Options) *Board {
 			}
 		}
 	}
-	b.view = view{cards: []contract.Card{}, projects: []contract.Project{}, sources: []contract.SourceStatus{}, settings: []contract.GroupingSetting{}, spend: contract.SpendSummary{Days: []contract.SpendDay{}}, gitlabHosts: []string{}, issueRepos: []model.ForgeRepo{}}
+	b.view = view{cards: []contract.Card{}, projects: []contract.Project{}, sources: []contract.SourceStatus{}, settings: []contract.GroupingSetting{}, spend: contract.SpendSummary{Days: []contract.SpendDay{}}, gitlabHosts: []string{}, gitlabGens: b.gitlabGenerationsLocked(), issueRepos: []model.ForgeRepo{}}
 	b.view.issues = b.issuesSummaryLocked(nil) // not locked yet: nobody else has b
 	return b
 }
@@ -520,11 +528,12 @@ func (b *Board) snapshotLocked() contract.Snapshot {
 		AgtermPresent: v.agterm,
 		Build:         b.build,
 
-		GroupingSettings: v.settings,
-		Leftovers:        v.leftovers,
-		Spend:            v.spend,
-		GitLabHosts:      v.gitlabHosts,
-		Issues:           v.issues,
+		GroupingSettings:  v.settings,
+		Leftovers:         v.leftovers,
+		Spend:             v.spend,
+		GitLabHosts:       v.gitlabHosts,
+		GitLabGenerations: maps.Clone(v.gitlabGens),
+		Issues:            v.issues,
 	}
 }
 
@@ -554,6 +563,7 @@ func buildOf(version, commit string) contract.Build {
 // changed. Callers hold b.mu.
 func (b *Board) rebuildLocked() {
 	b.clearIssuesOffLocked()
+	b.leftoverCoverageLocked()
 	b.noteGitLabDemandLocked()
 	now := b.now()
 	next, keys := b.deriveLocked(now)

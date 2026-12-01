@@ -11,6 +11,7 @@ import (
 
 	"github.com/IZZY-Agency/sitboard/internal/contract"
 	"github.com/IZZY-Agency/sitboard/internal/model"
+	"github.com/IZZY-Agency/sitboard/internal/source"
 	"github.com/IZZY-Agency/sitboard/internal/state"
 )
 
@@ -207,17 +208,33 @@ func TestGitLabLinkMustBeTheBuiltOne(t *testing.T) {
 
 // Leftovers has evidence from GitHub only: nothing of a GitLab repo is
 // looked at but its checkouts.
+// A GitLab clone with no yes for its host is not checked (unclear, never
+// clean), whether glab has not answered yet or is missing (#160 review 3:
+// 18); only GitLab switched off makes it another forge's (checkouts only).
 func TestLeftoversSkipGitLabRepos(t *testing.T) {
-	e, _ := newGitLabEnv(t)
-	gl := model.GitLabRepo("gitlab.example.com", "example-group/example-project")
-	e.repos.set(alpha, model.Repo{Root: alpha, MainRoot: alpha, Remote: gl, Branch: model.Of("main")})
-	e.board.applySync(session("w", model.StatusFinished, tNow))
-	b := e.board
-	b.mu.Lock()
-	repos, _, _ := b.leftoverInputsLocked()
-	b.mu.Unlock()
-	if len(repos) != 1 || !repos[0].checkoutsOnly {
-		t.Fatalf("GitLab repo looked at: %+v", repos)
+	for _, c := range []struct {
+		name    string
+		state   source.State
+		unclear bool
+	}{
+		{"no answer yet", source.StateOK, true},
+		{"glab missing", source.StateMissing, true},
+		{"switched off", source.StateOff, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, _ := newGitLabEnv(t)
+			e.board.SetSources([]source.Status{{Kind: source.KindGit, State: source.StateOK}, {Kind: source.KindGitHub, State: source.StateOK}, {Kind: source.KindGitLab, State: c.state}})
+			gl := model.GitLabRepo("gitlab.example.com", "example-group/example-project")
+			e.repos.set(alpha, model.Repo{Root: alpha, MainRoot: alpha, Remote: gl, Branch: model.Of("main")})
+			e.board.applySync(session("w", model.StatusFinished, tNow))
+			b := e.board
+			b.mu.Lock()
+			repos, _, _, _ := b.leftoverInputsLocked()
+			b.mu.Unlock()
+			if len(repos) != 1 || repos[0].unclear != c.unclear || repos[0].checkoutsOnly == c.unclear || repos[0].ev != nil {
+				t.Fatalf("GitLab repo: %+v", repos)
+			}
+		})
 	}
 }
 
@@ -254,7 +271,7 @@ func TestLeftoverSessionsNeedGitHubEvidence(t *testing.T) {
 	}
 	b := e.board
 	b.mu.Lock()
-	_, sessions, protected := b.leftoverInputsLocked()
+	_, sessions, protected, _ := b.leftoverInputsLocked()
 	b.mu.Unlock()
 	if len(sessions) != 1 || sessions[0].folder != alpha {
 		t.Fatalf("leftover sessions %+v, want only the one that created the GitHub change", sessions)

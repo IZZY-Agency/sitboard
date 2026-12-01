@@ -43,7 +43,7 @@ func (f *fakeGlab) Host(_ context.Context, host string) error {
 
 func (f *fakeGlab) Failing(string) string { return "" }
 
-func (f *fakeGlab) Subfolder(string) string { return "" }
+func (f *fakeGlab) Subfolder(string) (string, bool) { return "", true }
 
 func (f *fakeGlab) asked() []string {
 	f.mu.Lock()

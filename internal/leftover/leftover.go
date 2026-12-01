@@ -49,10 +49,38 @@ const (
 
 // Item is one merged pull request's leftovers in a repo.
 type Item struct {
-	PR       model.PullRequest
-	Branch   string // local branch; "" when only the branch on GitHub is left
+	PR     model.PullRequest
+	Branch string // local branch; "" when only the branch on GitHub is left
+	// AtHead: the local branch's tip is the merged pull request's head
+	// itself, not one of its commits before it.
+	AtHead   bool
 	Worktree string // absolute; "" when none
-	Ignored  int    // git-ignored entries in the worktree
+	// GitDir is the repository's shared git folder (its common directory),
+	// absolute: the plain git lines name the repository by it.
+	GitDir  string
+	Ignored int // git-ignored entries in the worktree
+	// OtherDisk: the worktree is not on the main checkout's disk, or that
+	// could not be told. Its file names may compare differently there
+	// (core.ignoreCase is the repository's), so the remove command is not
+	// offered.
+	OtherDisk bool
+	// OddName: a branch or checkout name of the repository, this one's
+	// included, is not plain ASCII (fold), so the remove command is not
+	// offered.
+	OddName bool
+	// RefHook: git may run a reference-transaction hook in the repository
+	// (model.RepoInventory.RefHook), which could copy the branch's deletion
+	// elsewhere or refuse it once the worktree is gone: no remove command.
+	RefHook bool
+	// Namesake: another local branch, or a checkout's branch, has a name
+	// that differs from this one only in case; the command refuses it, so
+	// it is not offered.
+	Namesake bool
+	// IgnoreCase: the repository ignores case (core.ignoreCase true, or
+	// unread) while the worktree's file system tells cases apart, or that
+	// could not be told: git may overlook an untracked file whose name
+	// differs from a tracked one only in case, so no remove command.
+	IgnoreCase bool
 	// Waiting: a leftover session sits in the worktree, and every process
 	// in it is that session's: the worktree is in use by its session only.
 	Waiting bool
@@ -121,9 +149,9 @@ func Names(inv model.RepoInventory) (names []string, partial bool) {
 			mainBranch, _ = w.Branch.Get()
 		}
 	}
-	seen := map[string]bool{mainBranch: true, "": true}
+	seen := map[string]bool{"": true}
 	add := func(n string) {
-		if seen[n] {
+		if seen[n] || fold(n) == fold(mainBranch) {
 			return
 		}
 		seen[n] = true
@@ -148,25 +176,26 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 	for _, pr := range r.PRs {
 		byBranch[pr.HeadBranch] = append(byBranch[pr.HeadBranch], pr)
 	}
+	odd := oddNames(inv)
 	wtOf := map[string][]model.Worktree{} // git lets a branch be checked out in several (worktree add --force)
 	busy := map[string]bool{}             // branches an operation under way holds
 	mainBranch := ""
 	for _, w := range inv.Worktrees {
 		for _, b := range w.Busy {
-			busy[b] = true
+			busy[fold(b)] = true
 		}
 		b, ok := w.Branch.Get()
 		if !ok {
 			continue // detached: no branch, nothing to tie to a pull request
 		}
 		if w.Operation {
-			busy[b] = true
+			busy[fold(b)] = true
 		}
 		if w.Main {
 			mainBranch = b
 			continue
 		}
-		wtOf[b] = append(wtOf[b], w)
+		wtOf[fold(b)] = append(wtOf[fold(b)], w)
 	}
 	originTip := map[string]string{}
 	for _, b := range inv.Remote {
@@ -187,10 +216,12 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 
 	done := map[string]bool{}
 	for _, br := range inv.Branches {
-		if br.Name == mainBranch {
-			continue
+		if fold(br.Name) == fold(mainBranch) {
+			continue // the main checkout's, maybe named in another case (#186)
 		}
-		wts := wtOf[br.Name]
+		// A checkout naming the branch in another case is held back as
+		// unknown: git, asked from it, gives another branch (sameWorktree).
+		wts := wtOf[fold(br.Name)]
 		if r.Incomplete[br.Name] {
 			// Some of its pull requests may be missing, an open one among
 			// them: merged work here is held back.
@@ -256,7 +287,7 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 				continue
 			}
 		}
-		if busy[br.Name] {
+		if busy[fold(br.Name)] {
 			hold(ReasonInUse)
 			continue
 		}
@@ -272,7 +303,8 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 			hold(ReasonUnknown)
 			continue
 		}
-		it := Item{PR: pr, Branch: br.Name}
+		it := Item{PR: pr, Branch: br.Name, AtHead: pr.HeadOID != "" && br.Tip == pr.HeadOID, OddName: odd, GitDir: inv.CommonDir, RefHook: inv.RefHook,
+			Namesake: namesake(inv, br.Name)}
 		if hasWT {
 			switch {
 			case len(wts) > 1:
@@ -325,6 +357,8 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 				continue
 			}
 			it.Worktree, it.Ignored = w.Path, st.Ignored
+			it.OtherDisk = !sameVolume(r.Root, w.Path)
+			it.IgnoreCase = caseBlind(inv.IgnoreCase, w.Path)
 		}
 		remote(&it, r.Bases)
 		items = append(items, it)
@@ -332,7 +366,7 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 
 	// Branches left only on GitHub, whose local branch is gone.
 	for _, b := range inv.Remote {
-		if done[b.Name] || b.Name == mainBranch {
+		if done[b.Name] || fold(b.Name) == fold(mainBranch) {
 			continue
 		}
 		if r.Incomplete[b.Name] {
@@ -355,6 +389,64 @@ func Scan(ctx context.Context, git source.RepoInventory, r Repo, inv model.RepoI
 		}
 	}
 	return items, held
+}
+
+// fold is a branch name as a case-insensitive ref store sees it: on one (a
+// loose ref on macOS's default volume) a checkout can name its branch
+// refs/heads/Topic while the ref is stored, and listed, as topic. Comparing
+// a checkout's branch with a ref by fold errs toward holding back.
+//
+// Only a plain ASCII name is folded. Beyond ASCII a file system may take
+// names for one another that lowercasing does not (ſ and s on APFS): such a
+// name matches only itself, and its repository gets no remove command
+// (Item.OddName).
+func fold(name string) string {
+	if !plain(name) {
+		return name
+	}
+	return strings.ToLower(name)
+}
+
+// plain: every character is printable ASCII.
+func plain(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// oddNames: a branch or a checkout of the repository has a name that is not
+// plain ASCII.
+func oddNames(inv model.RepoInventory) bool {
+	for _, b := range inv.Branches {
+		if !plain(b.Name) {
+			return true
+		}
+	}
+	for _, w := range inv.Worktrees {
+		if name, on := w.Branch.Get(); on && !plain(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// namesake: a local branch, or a checkout's branch, other than name has a
+// name that differs from it only in case (fold), as Remove refuses.
+func namesake(inv model.RepoInventory, name string) bool {
+	for _, b := range inv.Branches {
+		if b.Name != name && fold(b.Name) == fold(name) {
+			return true
+		}
+	}
+	for _, w := range inv.Worktrees {
+		if on, ok := w.Branch.Get(); ok && on != name && fold(on) == fold(name) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameWorktree: git, asked from the worktree's folder, finds that very
@@ -492,4 +584,14 @@ func inside(dirs []string, dir string) bool {
 		}
 	}
 	return false
+}
+
+// sameVolume: a and b are on the same device, as far as can be told.
+func sameVolume(a, b string) bool {
+	da, err := VolumeOf(a)
+	if err != nil {
+		return false
+	}
+	db, err := VolumeOf(b)
+	return err == nil && da == db
 }

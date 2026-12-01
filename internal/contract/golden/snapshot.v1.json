@@ -1,5 +1,5 @@
 {
-  "version": 24,
+  "version": 28,
   "seq": 42,
   "generatedAt": "2026-11-17T10:00:00Z",
   "sources": [
@@ -94,7 +94,7 @@
         "known": false,
         "open": 0
       },
-      "issuesKey": "gitlab:gitlab.example.com/example-group/example-project"
+      "issuesKey": "gitlab:gitlab.example.com/example-group/example-project@/"
     }
   ],
   "cards": [
@@ -628,6 +628,9 @@
   "gitlabHosts": [
     "gitlab.example.com"
   ],
+  "gitlabGenerations": {
+    "gitlab.example.com": "5f3a9c1e7b2d4a60.0.3"
+  },
   "issues": {
     "state": "ready",
     "asOf": "2026-11-17T10:00:00Z",

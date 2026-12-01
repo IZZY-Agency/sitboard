@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/IZZY-Agency/sitboard/internal/adapters/internal/runner"
 	"github.com/IZZY-Agency/sitboard/internal/model"
@@ -137,8 +140,8 @@ func TestSourceHostSubfolderIsValidated(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || s.Subfolder(selfHosted) != c.want {
-			t.Errorf("subfolder %q: %v, got %q", c.sub, err, s.Subfolder(selfHosted))
+		if got, current := s.Subfolder(selfHosted); err != nil || got != c.want || !current {
+			t.Errorf("subfolder %q: %v, got %q (current %v)", c.sub, err, got, current)
 		}
 	}
 }
@@ -162,8 +165,8 @@ func TestSourceHost(t *testing.T) {
 	p, f, _ := newUnchecked(t)
 	s = &Source{p: p}
 	f.sub = map[string]string{selfHosted: "/apps/gitlab/\n"}
-	if s.Subfolder(selfHosted) != "" {
-		t.Errorf("subfolder before any check: %q", s.Subfolder(selfHosted))
+	if got, current := s.Subfolder(selfHosted); got != "" || current {
+		t.Errorf("subfolder before any check: %q (current %v)", got, current)
 	}
 	if err := s.Host(ctx, selfHosted); err != nil {
 		t.Errorf("subfolder: %v", err)
@@ -171,8 +174,9 @@ func TestSourceHost(t *testing.T) {
 	if err := s.Host(ctx, selfHosted+":8443"); err != nil {
 		t.Errorf("with a port: %v", err)
 	}
-	if got := s.Subfolder(selfHosted + ":8443"); got != "apps/gitlab" || s.Subfolder(selfHosted) != got {
-		t.Errorf("subfolder %q", got)
+	got, current := s.Subfolder(selfHosted + ":8443")
+	if same, _ := s.Subfolder(selfHosted); got != "apps/gitlab" || !current || same != got {
+		t.Errorf("subfolder %q (current %v)", got, current)
 	}
 	if n := f.count("auth"); n != 1 {
 		t.Errorf("%d login checks for one host name, want 1", n)
@@ -286,21 +290,67 @@ func TestSourceProbe(t *testing.T) {
 	}
 }
 
-// On a board whose GitLab has a web port, a failed call shows on its line:
-// calls go, and fail, by the host name, so the line for the site and the line
-// for the name are one.
+// On a board whose GitLab has a web port, a failed call shows on its line
+// (calls go, and fail, by the host name), no evidence call goes while the
+// host waits out its rate limit, and the next answer clears the line.
 func TestSourceFailingWithAWebPort(t *testing.T) {
 	ctx := context.Background()
-	p, f, _ := newAdapter(t, Options{})
+	p, f, c := newAdapter(t, Options{})
 	s := &Source{p: p}
 	site := selfHosted + ":8443"
+	apiAt(p, f, site)
+	repo := model.GitLabRepo(site, project)
+	f.bind = ok(projectURLAnswer("https://" + site + "/" + project))
+	limited := true
 	f.graphql = func([]string) ([]byte, error) {
-		return nil, &runner.ExitError{Code: 1, Stderr: []byte("glab: 429 Too Many Requests (HTTP 429)\n")}
+		if limited {
+			return nil, &runner.ExitError{Code: 1, Stderr: []byte("glab: 429 Too Many Requests (HTTP 429)\n")}
+		}
+		return evAnswerOf("main", []string{}, false, []string{}, false), nil
 	}
-	if _, err := s.Lookup(ctx, model.GitLabRepo(site, project), []int{1}, nil); err == nil {
-		t.Fatal("a rate limit is an error")
+	if _, err := s.Evidence(ctx, repo, []string{"feat"}); err == nil {
+		t.Fatal("a rate limit is evidence")
 	}
 	if s.Failing(site) == "" || s.Failing(site) != s.Failing(selfHosted) {
 		t.Fatalf("line %q, for the name %q", s.Failing(site), s.Failing(selfHosted))
+	}
+	n := len(f.calls)
+	c.add(time.Minute)
+	if _, err := s.Evidence(ctx, repo, []string{"feat"}); !errors.Is(err, source.ErrRateLimited) || len(f.calls) != n {
+		t.Fatalf("in backoff: %v, %d calls", err, len(f.calls)-n)
+	}
+	c.add(rateLimitBackoff)
+	approve(t, p, selfHosted) // the yes kept ran out meanwhile
+	limited = false
+	if _, err := s.Evidence(ctx, repo, []string{"feat"}); err != nil || s.Failing(site) != "" {
+		t.Fatalf("after the wait: %v, line %q", err, s.Failing(site))
+	}
+}
+
+// A merge request from a lookup carries the branch it merges into and
+// whether that is the project's default branch (GitLab's rootRef), as
+// GitHub's pull requests do: Leftovers needs both to let a finished session
+// in its repo's main checkout go. Without a default branch from GitLab none
+// is the default.
+func TestSourceLookupGivesTheTarget(t *testing.T) {
+	ctx := context.Background()
+	n := func(iid int, target string) string {
+		return strings.Replace(node(iid, "feat"+strconv.Itoa(iid), 1000, 1000, "merged"), `"sourceBranch"`, `"targetBranch":`+strconv.Quote(target)+`,"sourceBranch"`, 1)
+	}
+	repo := model.GitLabRepo(selfHosted, project)
+	p, f, _ := newAdapter(t, Options{})
+	f.graphql = ok([]byte(`{"data":{"project":{"repository":{"rootRef":"main"},"m":{"nodes":[` + n(1, "main") + `,` + n(2, "release") + `]}}}}`))
+	prs, err := (&Source{p: p}).Lookup(ctx, repo, []int{1, 2}, nil)
+	if err != nil || len(prs) != 2 || prs[0].BaseBranch != "main" || !prs[0].BaseIsDefault || prs[1].BaseBranch != "release" || prs[1].BaseIsDefault {
+		t.Fatalf("%v %+v", err, prs)
+	}
+	i := slices.IndexFunc(f.calls, func(c []string) bool { return len(c) > 1 && c[1] == "graphql" })
+	if q := argsOf(f.calls[i])["query"]; !strings.Contains(q, "repository{rootRef}") || !strings.Contains(q, " targetBranch ") {
+		t.Errorf("query %s", q)
+	}
+	p, f, _ = newAdapter(t, Options{})
+	f.graphql = ok([]byte(`{"data":{"project":{"repository":{"rootRef":null},"m":{"nodes":[` + n(1, "main") + `]}}}}`))
+	if prs, err := (&Source{p: p}).Lookup(ctx, repo, []int{1}, nil); err != nil || len(prs) != 1 || prs[0].BaseIsDefault || prs[0].BaseBranch != "main" {
+		t.Fatalf("no default branch: %v %+v", err, prs)
 	}
 }

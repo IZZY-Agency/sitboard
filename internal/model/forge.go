@@ -161,7 +161,8 @@ func gitlabURL(re *regexp.Regexp, r ForgeRepo, kind string, n int) string {
 // (GitLab served at host/gitlab) the subfolder's own levels count toward the
 // 22: one level of mount leaves a 21-segment project. The mount and the
 // project are not validated apart on purpose: one rule is the same on the
-// server and in the page.
+// server and in the page, and a project that deep under a mount is not
+// checked (Leftovers says "not checked", never "clean").
 const maxGitLabPathDepth = 22
 
 var (

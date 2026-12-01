@@ -1,13 +1,16 @@
 // Leftovers: merged work still on this machine.
 // The server lists, on positive evidence only, the worktrees, branches and
-// sessions a merged pull request left behind. The list is for reading:
-// sitboard removes nothing and offers no way to. The page loads the list when
-// the sheet opens.
+// sessions a merged pull request left behind. Nothing is deleted from the
+// page: a row offers lines to copy and run in a terminal, the server's own
+// (internal/leftover/command.go): `sitboard leftovers remove` for a row in the
+// safe class, which checks everything again when it runs; for any other row,
+// why not and plain git lines. The page loads the list when the sheet opens.
 
 import {
   HeldReasonValues,
   LeftoverKindValues,
   LeftoversStateValues,
+  NotSafeReasonValues,
   Paths,
   type HeldCount,
   type HeldReason,
@@ -15,8 +18,10 @@ import {
   type LeftoverPart,
   type Leftovers,
   type LeftoversSummary,
+  type NotSafeReason,
 } from '../contract.gen';
 import { prHref as forgePrHref } from './derive';
+import { showable } from './text';
 
 export type LeftoversLoad =
   | { ok: true; leftovers: Leftovers }
@@ -46,20 +51,45 @@ function readPart(raw: unknown): LeftoverPart | null {
   return p;
 }
 
+// A line to copy may not hold what showable() refuses; the server's check
+// (safe in internal/leftover/command.go) is the same, and
+// testdata/unshown.json there is the table of cases both are tested on.
+const line = (v: unknown): v is string => typeof v === 'string' && v !== '' && showable(v);
+
+/**
+ * The lines a row offers to copy, in one of the three shapes the server
+ * sends: the remove command alone; why not, with its git lines (none when
+ * they cannot be written); or nothing. Lines only on a row with a local
+ * branch. Anything else offers nothing, not even a reason.
+ */
+function readLines(raw: Record<string, unknown>, parts: readonly LeftoverPart[]): Pick<Leftover, 'removeCommand' | 'notSafe' | 'gitLines'> {
+  const none = { removeCommand: '', gitLines: [] };
+  const cmd = raw.removeCommand ?? '';
+  const lines = raw.gitLines ?? [];
+  const why = raw.notSafe;
+  if (typeof cmd !== 'string' || !Array.isArray(lines) || !lines.every(line)) return none;
+  if (cmd === '' && why === undefined && lines.length === 0) return none;
+  if (!parts.some((p) => p.kind === 'branch')) return none;
+  if (cmd !== '') return why === undefined && lines.length === 0 && line(cmd) ? { removeCommand: cmd, gitLines: [] } : none;
+  if (!NotSafeReasonValues.includes(why as NotSafeReason)) return none;
+  return { removeCommand: '', notSafe: why as NotSafeReason, gitLines: [...lines] };
+}
+
 function readItem(raw: unknown): Leftover | null {
   if (!isObj(raw) || typeof raw.projectId !== 'string' || !isObj(raw.pullRequest) || !Array.isArray(raw.parts)) return null;
   const pr = raw.pullRequest;
   if (typeof pr.repo !== 'string' || typeof pr.number !== 'number' || !Number.isInteger(pr.number) || pr.number <= 0) return null;
-  // Leftovers has GitHub evidence only: an item of any other forge or host is not one this page can say anything true about.
-  if (pr.forge !== 'github' || pr.host !== 'github.com') return null;
+  // Evidence comes from GitHub or GitLab: an item of any other forge, or a GitHub one off github.com, is not one this page can say anything true about.
+  const forge = pr.forge === 'github' && pr.host === 'github.com' ? 'github' : pr.forge === 'gitlab' && typeof pr.host === 'string' && pr.host !== '' && pr.host !== 'github.com' ? 'gitlab' : null;
+  if (forge === null) return null;
   const parts = raw.parts.map(readPart).filter((p): p is LeftoverPart => p !== null);
   // An item whose every part is of a kind this page does not know shows nothing true.
   if (parts.length === 0) return null;
   const it: Leftover = {
     projectId: raw.projectId,
     pullRequest: {
-      forge: 'github',
-      host: 'github.com',
+      forge,
+      host: forge === 'github' ? 'github.com' : (pr.host as string),
       repo: pr.repo,
       number: pr.number,
       title: str(pr.title),
@@ -72,10 +102,23 @@ function readItem(raw: unknown): Leftover | null {
     parts,
     waiting: raw.waiting === true,
     ownSession: raw.waiting === true && raw.ownSession === true,
+    ...readLines(raw, parts),
   };
   if (validTime(raw.mergedAt)) it.mergedAt = raw.mergedAt;
   return it;
 }
+
+/**
+ * A gitlabGenerations map as the page may trust it: string values under
+ * non-empty keys only; anything else is no map at all.
+ */
+export function readGenerations(raw: unknown): Record<string, string> {
+  if (!isObj(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => e[0] !== '' && typeof e[1] === 'string'));
+}
+
+/** site's generation in g, or undefined when g has none for it. */
+export const generationOf = (g: Record<string, string>, site: string): string | undefined => (Object.hasOwn(g, site) ? g[site] : undefined);
 
 /**
  * Keeps what the page can show truthfully: items with a pull request and at
@@ -90,7 +133,7 @@ export function readLeftovers(raw: unknown): Leftovers | null {
         (h): h is HeldCount => isObj(h) && HeldReasonValues.includes(h.reason as HeldReason) && count(h.count) > 0,
       )
     : [];
-  const out: Leftovers = { state: raw.state as Leftovers['state'], items, held: held.map((h) => ({ reason: h.reason, count: h.count })), partial: raw.partial === true };
+  const out: Leftovers = { state: raw.state as Leftovers['state'], items, held: held.map((h) => ({ reason: h.reason, count: h.count })), partial: raw.partial === true, gitlabGenerations: readGenerations(raw.gitlabGenerations) };
   if (validTime(raw.asOf)) out.asOf = raw.asOf;
   return out;
 }
@@ -159,7 +202,7 @@ export function heldLine(held: readonly HeldCount[]): string {
  * finished session" when they are listed under another pull request.
  * Without a worktree, only what was checked: a session's pull requests are
  * merged ("finished"), a local branch is not checked out, a branch is left
- * on GitHub.
+ * on GitHub or GitLab.
  */
 export function verdict(it: Leftover): string {
   if (it.waiting) return `merged · nothing uncommitted · in use by ${it.ownSession ? 'its session' : 'a finished session'}`;
@@ -167,11 +210,53 @@ export function verdict(it: Leftover): string {
   const words = ['merged'];
   if (it.parts.some((p) => p.kind === 'session')) words.push('finished');
   if (it.parts.some((p) => p.kind === 'branch')) words.push('branch not checked out');
-  if (it.parts.some((p) => p.kind === 'remoteBranch')) words.push('branch still on GitHub');
+  if (it.parts.some((p) => p.kind === 'remoteBranch')) words.push(`branch still on ${forgeName(it)}`);
   return words.join(' · ');
 }
 
-/** The pull request's address when it is the one built for its own repository and number; '' otherwise. */
-export function prHref(it: Leftover): string {
-  return forgePrHref(it.pullRequest) ?? '';
+/** The forge the row's evidence came from, as the page names it. */
+export function forgeName(it: Leftover): string {
+  return it.pullRequest.forge === 'gitlab' ? 'GitLab' : 'GitHub';
+}
+
+/**
+ * The pull or merge request's address when it is the one built for its own
+ * repository and number, on github.com or on a GitLab host the snapshot
+ * lists; '' otherwise.
+ */
+export function prHref(it: Leftover, gitlabHosts: readonly string[] = []): string {
+  return forgePrHref(it.pullRequest, gitlabHosts) ?? '';
+}
+
+/** "No remove command: …." for a row offered plain git lines instead; "" for any other. */
+export function notSafeLine(it: Leftover): string {
+  if (it.removeCommand || !it.notSafe) return '';
+  const n = it.parts.find((p) => p.kind === 'worktree')?.ignored ?? 0;
+  const why: Record<NotSafeReason, string> = {
+    inUse: 'a session still sits in its worktree',
+    ignored: n > 0 ? `its worktree holds ${n} git-ignored ${n === 1 ? 'entry' : 'entries'}` : 'its worktree holds git-ignored entries',
+    noHead: 'no merged head is known for it',
+    behind: 'its branch is behind the merged head',
+    otherDisk: 'its worktree is on another disk than its repository',
+    name: 'a branch name in its repository is not plain ASCII',
+    hook: 'its repository runs a hook when a branch is deleted',
+    namesake: 'another branch name in its repository differs from its own only in case',
+    ignoreCase: 'its repository ignores case on a file system that tells cases apart',
+    noCommand: 'sitboard cannot write its own command for it',
+  };
+  return `No remove command: ${why[it.notSafe]}.`;
+}
+
+/**
+ * The branch's page on the forge, beside its pull request's own address
+ * (prHref): /pull/N becomes /tree/<branch>, GitLab's /-/merge_requests/N
+ * /-/tree/<branch>, each part of the name encoded. '' when the address is
+ * not a pull request's, or the name has an empty, . or .. part.
+ */
+export function branchHref(prHref: string, branch: string): string {
+  const parts = branch.split('/');
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return '';
+  const m = /^(https:\/\/[^/]+\/.+?)\/(pull|-\/merge_requests)\/\d+$/.exec(prHref);
+  if (!m) return '';
+  return `${m[1]}/${m[2] === 'pull' ? 'tree' : '-/tree'}/${parts.map(encodeURIComponent).join('/')}`;
 }

@@ -291,10 +291,10 @@ facts:
     text: >-
       **Leftovers.** A quiet "N leftovers" link in the status bar lists merged
       work still on the machine that sitboard has evidence for: a worktree,
-      branch or branch on GitHub whose pull request merged into the default
-      branch, and idle sessions whose own pull requests all merged at least 24
-      hours ago. Each item links its merged pull request and says what sitboard
-      checked, for example "merged · nothing uncommitted · not in use". Work
+      branch or branch on GitHub or GitLab whose pull or merge request merged
+      into the default branch, and idle sessions whose own pull or merge
+      requests all merged at least 24 hours ago. Each item links its merged
+      pull or merge request and says what sitboard checked, for example "merged · nothing uncommitted · not in use". Work
       that still holds something (commits after the merge, uncommitted files, a
       stash, a process in the folder) is only counted, except a worktree in use
       only by finished sessions that are themselves listed, shown as "in use by
@@ -302,24 +302,76 @@ facts:
       a worktree back: it is listed with a warning that says how many it holds
       (such as `.env` or `node_modules`), unless sitboard could not list every
       checkout of the repositories on the board, as one could hide among them.
-      It is a list only. GitHub only; off with `--no-github`.
+      A clone sitboard cannot ask its forge about now (gh or glab missing, no
+      glab login for its host, a plain `http` GitLab origin, an ssh or
+      `git://` one on a port other than its protocol's own, a GitLab web
+      address other than the one glab's own configuration sends its calls
+      to) is not checked,
+      and the list says it may be incomplete. So is an idle session with a
+      GitLab merge request on a web address that no clone on the board is
+      asked about, in a project GitLab last said is gone, or on a host whose
+      login waits for a new check, and one whose merge request is on one
+      GitLab address while another of its changes, or the checkout it sits
+      in, is on GitHub or another address. For a GitLab fork, no branch on
+      GitLab is listed (an open merge request from it into the project it was
+      forked from is not among the fork's own), and the list says it may be
+      incomplete. Leftovers is off while both GitHub and GitLab are
+      switched off (`--no-github` and `--no-gitlab`).
+      Nothing is deleted from the page: an item with a local branch whose
+      paths and names can be written safely offers lines to copy and run in a
+      terminal; an idle session alone offers none. When no session sits in its
+      worktree, the worktree holds no git-ignored entries and is on the main
+      checkout's disk, its branch still points at the merged pull or merge
+      request's head, and its repository's branch and checkout names are
+      plain ASCII, none differing from the branch's only in case, and it runs
+      no reference-transaction hook and does not ignore case
+      (`core.ignoreCase`) on a file system that tells cases apart, the line
+      is `sitboard leftovers remove`.
+      When it runs, it checks all of that again but the sessions, checking
+      instead that no process of yours works in the worktree; it also checks,
+      among other things, that the worktree is clean, not locked, and holds no submodule, no
+      other repository, no mount and no ref of its own, and that no stash may
+      be the branch's. Then it deletes the worktree with `git worktree remove`
+      and the branch with `git update-ref -d` at that head, for good: sitboard
+      keeps no copy, and git's records of their earlier states (reflogs,
+      `ORIG_HEAD`) go with them. Any other item with a local branch says why
+      not and, when they can be written safely, offers plain git lines for
+      the same two steps (one, for a branch without a worktree), which check
+      only what git checks. While a
+      repository joined, left or changed during the look, no line is offered
+      until the next one. A branch on GitHub or GitLab gets only a
+      link to its page there.
     brief: >-
       Merged work still on the machine that sitboard has evidence for (a
-      worktree, a branch, a branch on GitHub, an idle session) is listed with
-      what it checked, such as "merged · nothing uncommitted · not in use". A
-      list only, and GitHub only.
+      worktree, a branch, a branch on GitHub or GitLab, an idle session) is
+      listed with what it checked, such as "merged · nothing uncommitted · not
+      in use", and, for a local branch whose paths and names can be written
+      safely, lines to copy that remove it, which you run yourself; nothing
+      is deleted from the page.
     anchors:
       - code: internal/core.sessionLeftover
       - code: internal/leftover.Scan
-      - code: internal/core.onlyGitHub
+      - code: internal/core.Board.leftoversStateLocked
+      - code: internal/core.Board.leftoverInputsLocked
       - file: web/src/data/leftovers.ts
         has: "in use by ${it.ownSession ? 'its session' : 'a finished session'}"
       - file: web/src/components/LeftoversSheet.svelte
         has: git-ignored
+      - file: web/src/components/LeftoversSheet.svelte
+        has: nothing is deleted from this page
+      - code: internal/core.Board.copyLines
+      - code: internal/leftover.Remove
+      - code: internal/leftover.GitLines
+      - test: internal/leftover.TestRemoveRefusesOutsideTheSafeClass
       - code: internal/adapters/gitsrc.resolver.TreeStatus
       - test: internal/leftover.TestLabCases
       - test: internal/core.TestLeftoverWorktreeWithItsSession
       - test: internal/core.TestLeftoversOffWithoutGitHub
+      - test: internal/core.TestLeftoversOnGitLab
+      - test: internal/core.TestLeftoversMissingToolIsNotChecked
+      - test: internal/core.TestLeftoversWithholdAForksBranches
+      - test: internal/core.TestLeftoverSessionOnASiteWithoutAClone
+      - test: internal/core.TestGitLabSessionNeedsCurrentEvidence
 
   - id: issues
     text: >-
@@ -339,23 +391,33 @@ facts:
       or only those with one. The project tiles count the listed issues with
       no agent seen, and a card can name issues it looked at. A star pins an
       issue to the top of its repository's list; pins are saved in sitboard's state file; when sitboard runs without a writable state (for example with `--no-state`) they last until it stops. A pinned issue that is
-      not among the 30 can show there too: on GitHub, sitboard asks for it by
-      number in the same lookup, and the row shows its title once GitHub has
-      answered, or that it was closed since you pinned it (such a pin goes 7
-      days after sitboard first saw it closed, unless GitHub reports it open
-      again first); nothing is asked of GitLab for one, so its row shows no
-      title. Project
+      not among the 30 can show there too: sitboard asks its forge for it by
+      number in the same lookup, and the row shows its title once the forge
+      has answered, or that it was closed since you pinned it. On GitHub such
+      a pin goes 7 days after sitboard first saw it closed, unless GitHub
+      reports it open again first; a GitLab pin goes only when you unpin it,
+      and GitLab is asked for it only once an earlier answer for the same glab
+      login showed glab's route to reach the project's own GitLab, so until
+      then its row shows no title. A GitLab pin saved by sitboard 0.6.0 for
+      a project in a nested group, or on a GitLab under a subfolder, is never
+      asked for, as 0.6.0 cannot tell which project it named: it is a row of
+      its own, also when the list holds an issue of that number, and shows
+      its number and link until you unpin it and pin it again. Project
       tiles and rail rows show the open counts the forge has
       given for a project's repositories (rail rows when above zero). GitLab
       issues are asked through your own `glab`, for a host name whose glab
       login check passed; glab sends them where its own configuration for
       that name points. Off with
-      `--no-github` for GitHub and `--no-gitlab` for GitLab.
+      `--no-github` for GitHub and `--no-gitlab` for GitLab. A listed issue
+      with no agent seen also offers "start an agent": see "Starting an agent
+      on an issue".
     brief: >-
       The open GitHub and GitLab issues of your projects' repositories, read
       only, grouped by milestone, with a project's count on its tile once its
       forge has answered, and which agents are on or looked at each; a star
-      pins an issue to the top of its list.
+      pins an issue to the top of its list, and a listed issue with no agent
+      seen offers to start one: a new terminal session shows the command and
+      runs it when you press Enter there, or the page gives it to copy.
     anchors:
       - value: internal/model.MaxRepoIssues
         is: "30"
@@ -394,7 +456,7 @@ facts:
       - code: internal/core.Board.SetIssuePin
       - code: internal/core.Board.pinsToAskLocked
       - test: internal/core.TestEveryPinIsAskedInOneLook
-      - test: internal/core.TestAGitLabPinIsNeverAskedNorReported
+      - test: internal/core.TestAGitLabPinIsAskedAndNeverReported
       - code: internal/core.Board.pinnedRowsLocked
       - code: internal/core.Board.linkIssuesLocked
 
@@ -406,7 +468,8 @@ facts:
       without agterm, when a tmux client is attached to that pane's server
       (with none attached, the click says the jump failed and offers to retry).
       A card with no terminal to jump to shows the session's folder and name
-      to copy instead.
+      to copy instead. agterm and tmux also open the new session of an agent
+      you start on an issue (see "Starting an agent on an issue").
     brief: >-
       Click a card to focus its session in agterm, if you use it, or a Claude
       Code session's tmux pane, when a tmux client is attached (with none, the
@@ -421,6 +484,70 @@ facts:
         has: "kind: 'failed', what: `Jump to"
       - file: web/src/components/ActionNotice.svelte
         has: "Open it yourself: the folder and the session name, to copy."
+
+  - id: start-agent
+    text: >-
+      **Starting an agent on an issue.** On an issue with no agent seen you
+      can start one: you choose the folder (a checkout of that repository on
+      the board), Claude Code or Codex, your own permission setting or, for
+      Claude Code, plan mode (no mode that skips permission prompts or the
+      sandbox is offered or accepted), and whether the agent works in a
+      worktree of its own with its `--worktree` flag: for Claude Code the
+      worktree issue-N (the one from an earlier start, if it exists); Codex
+      names its worktree itself (sitboard itself makes no worktree or branch).
+      sitboard then opens a new agterm session in that folder, or a new window
+      on the tmux server of the latest session in tmux, that shows the command
+      and waits for you there: a plain Enter typed after its question runs it
+      through your login shell; input from before the question is discarded,
+      and a paste, Ctrl-C or anything else typed cancels (a terminal that
+      does not mark pastes cannot tell a pasted empty line from Enter); either
+      way the
+      session then stays open as your own shell. Showing the new tmux window
+      in front can select the agterm session that already hosts that tmux, as
+      the jump does. With a shell other than sh, bash, zsh or fish, it shows
+      the command for you to run. sitboard types nothing into any session,
+      runs nothing without your Enter there, and never types into, stops or
+      changes a session that was already there. The command is fixed: `claude`
+      or `codex`, those flags, and a first prompt naming only the issue number
+      and the repository (`Work on issue #34 of owner/repo.`), never the
+      issue's title, body or labels; every word is quoted. Your shell finds
+      the tool by its name: your own function of that name is used, and in
+      fish your alias too; an alias in sh, bash or zsh is not. The new
+      session's command line holds only sitboard's path, the word `start` and
+      a random ticket that works once, and the session is named issue-N: that
+      is all an agterm window attached to another machine receives. The rest,
+      the folder included, stays in a ticket file private to your account on
+      this machine (see what it writes), which the new session reads and
+      deletes. A folder whose name holds control or direction-changing
+      characters gets no session, only the command to copy. The page sends
+      only ids and choices, never a folder, a command or a prompt; sitboard
+      takes the folder from its own board. It opens one session at a time;
+      after a session opened, or may have opened, it opens another for the
+      same issue only after a minute, and for any issue after 5 seconds.
+      Without agterm or tmux, or
+      with `--no-state` (which writes no ticket), the page shows the command
+      to copy. For this the page gets which terminals can open a session now,
+      which of the two tools are on this machine with the modes each takes,
+      the command, whether a session opened, and a short note.
+    keeps: [waits for you there, runs nothing without your Enter, never the issue's title, body or labels]
+    anchors:
+      - test: internal/startcmd.TestTheCommandIsBuiltFromTheFixedTemplate
+      - test: internal/startcmd.TestUnknownToolsAndModesAreRefused
+      - test: internal/server.TestStartReadsNoPathCommandOrPrompt
+      - test: internal/server.TestStartHold
+      - test: internal/core.TestStartFolderRefusesAnIssueWithAnAgentSeen
+      - file: internal/startcmd/startcmd.go
+        has: '"Work on issue #"'
+      - field: IssueStartOptions.terminals
+      - field: IssueStartOptions.tools
+      - field: StartToolModes.tool
+      - field: StartToolModes.modes
+      - field: IssueStarted.terminal
+      - field: IssueStarted.command
+      - field: IssueStarted.opened
+      - field: IssueStarted.note
+      - test: cmd/sitboard.TestNoStateHasNoLauncher
+      - test: internal/server.TestStartFolderThatCannotBeShownAnswersCopy
 
   # ── Home page and FAQ only ─────────────────────────────────────────────────
   - id: views-switch
@@ -589,16 +716,24 @@ facts:
 
   - id: faq-control
     text: >-
-      No. sitboard only shows agents. Its actions are focusing a session in
-      agterm or its tmux pane (or showing its details to copy), marking a card
-      as seen, marking the catch-up read, turning notifications on or off, and
-      forgetting or setting a project grouping, and pinning or unpinning an
-      issue (which changes only sitboard's own state, nothing on GitHub
-      or GitLab); it never types into, stops or
-      changes a session, and it lists leftovers but removes nothing.
+      No. sitboard shows agents; it stops or controls none, and runs one only
+      when you start it on an issue yourself. Its actions are focusing a
+      session in agterm or its tmux pane (or showing its details to copy),
+      marking a card as seen, marking the catch-up read, turning notifications
+      on or off, forgetting or setting a project grouping, pinning or
+      unpinning an issue (which changes only sitboard's own state, nothing on
+      GitHub or GitLab), and starting an agent on an issue: it opens a new
+      terminal session that shows a start command and waits for you, so
+      nothing runs until you press Enter there. It types nothing into any
+      session, never stops or changes a session that was already there, and it
+      removes no leftover itself: it lists them, with a line you can copy and
+      run to remove one.
+    keeps: [until you press Enter there]
     anchors:
       - file: internal/server/actions.go
         has: StatusNoContent
+      - test: internal/adapters/agterm.TestOpenCreatesASessionRunningTheCommand
+      - test: internal/adapters/tmux.TestOpenMakesAWindowRunningTheCommand
 
   - id: install-homebrew
     text: >-
@@ -619,8 +754,9 @@ facts:
       Needs Claude Code or Codex. agterm is optional and adds the one-click
       jump and better card titles; a Claude Code session in tmux jumps to its
       pane when a tmux client is attached. glab, logged in, adds GitLab merge
-      requests. Not there yet: leftovers on GitLab, and removing leftovers.
-    of: [jump, gitlab-mrs, not-yet-gitlab-leftovers, not-yet-removal]
+      requests and leftovers. Not there yet: removing leftovers from the
+      page.
+    of: [jump, gitlab-mrs, not-yet-removal]
 
   # ── Privacy ────────────────────────────────────────────────────────────────
   - id: runs-while
@@ -752,17 +888,63 @@ facts:
       issue lookups and within their limit of 100 repositories a look; each
       also asks for the address of the account glab is logged in with there
       (`currentUser`), which sitboard keeps in memory only, per host name, to
-      notice a change of account. After glab reports that GitLab rate limited
+      notice a change of account. With them go the numbers of the issues you
+      pinned in those projects, as many as fit a call (the rest in later
+      looks), and only over a route an earlier answer for the same glab login
+      showed to reach the project's own GitLab at its address: for a host
+      with a pin, sitboard first reads glab's api host and protocol for it
+      from glab's own configuration (`glab config get`, which contacts
+      nothing) and runs glab with them, and with the host's subfolder, set,
+      so the numbers go nowhere else, unless that GitLab itself answers
+      with a redirect: glab follows it, and has no option to refuse one;
+      glab reads such a call from its
+      standard input, so its numbers and paths are not in glab's command
+      line, which other users of the machine can see; an answer from another
+      address, with no
+      login, a protocol other than https, or an api host other than the
+      project's own site and port sends none. One exception: after you
+      switch glab's account on the same host, the first request can still
+      carry the numbers, verified under the previous login, to that same
+      GitLab. After glab reports that GitLab rate limited
       a host, issue and merge request lookups to it wait for the time glab's
       message gives, at least a minute, or five minutes when sitboard cannot
       read a time from it. When an issue lookup finds that a host refused
       glab's token, that host is not asked about issues for five minutes, on
       any of its web ports, unless a login check made after the refusal
-      passes before. No branch name goes to GitLab.
-      glab is asked about a host by its name without a port, so it goes
-      where its own configuration for that name points; sitboard then leaves
-      out a project whose answer names another address than the one it asked
-      about.
+      passes before. These lookups ask glab about a host by its name without
+      a port, so they go where its own configuration for that name points;
+      sitboard then leaves out a project whose answer names another address
+      than the one it asked about. Leftovers adds read-only calls of its own,
+      and only these send branch names: for each clone on the board whose
+      origin is an https, ssh or `git://` address (never a plain `http` one,
+      nor an ssh or `git://` one on a port other than its protocol's own) on
+      a host whose login check passed, up to 100 of its branch names
+      (local branches, never-pushed ones included, first, then origin's),
+      and, for a merged branch still on GitLab, where it points now; none
+      when no name qualifies. Every one of these calls goes over https to one
+      address: GitLab's API at the clone's own host and web port, under the
+      subfolder glab had for that host at its login check; glab only picks
+      the login, and reads each call from its standard input, so the branch
+      names are not in its command line, which other users of the machine
+      can see. As glab sends its token with every call, wherever it goes,
+      none is made unless that host and web port are the ones glab's own
+      configuration for the name sends its calls to, over https; otherwise
+      the clone is shown as not checked. The first
+      carries no branch name: it asks for the project's web address and the
+      account's, and whether the project is a fork (where the branch tips are
+      then not asked), and the names go only when the answer is the clone's project
+      at that address (with glab logged in to a GitLab at the root of an
+      address, a clone of another GitLab under a subfolder of that address is
+      asked about at the root, and a project of the same full path there
+      passes as the clone's and receives its branch names); every later answer must say the same project and
+      account, or the clone is shown as not checked. Then, per 50 names, up
+      to 4 calls for the lists (a further page sends the same names again)
+      and one for branch tips: at most 11 calls per clone. When that address
+      answers a call with a 307 or 308 redirect, glab follows it to any host,
+      sending the call there again with the branch names and glab's token,
+      and sitboard cannot tell it not to; an answer that then does not give
+      the clone's own addresses makes the clone show as not checked, but what
+      was sent has gone.
     short: >-
       to GitLab, `glab` talks only about a GitLab host that a session inside
       `--roots` points to (the host of a merge request it created or a push of
@@ -775,14 +957,27 @@ facts:
       session created or a push of its named, and ask which issues such a
       merge request closes; issue lookups send the paths of your projects'
       GitLab repositories and ask for the address of the account glab uses
-      there, kept in memory only. No branch name goes to GitLab.
+      there, kept in memory only, and the numbers of the issues you pinned
+      there, on glab's standard input, only over a route an earlier answer for
+      the same login showed to reach the project's own GitLab; but after you
+      switch glab's account on the same host the first request can still
+      carry them, and glab follows a redirect with them. Leftovers sends up to
+      100 branch names per clone whose origin is an https, ssh or `git://`
+      address (never plain `http`), over https to the clone's own host and
+      port, under the subfolder of glab's login there, and only once GitLab
+      confirmed the project's address there: at most 11 calls per clone. glab follows a 307 or 308 redirect that address
+      answers with, to any host, sending the names and its token there again.
     brief: >-
       `glab` sends its own login check, which contacts the host when glab has
       a login stored for it, and, once that check has passed for a host name,
       read-only lookups with a project's path or id and merge request numbers,
-      and for open issues, which also ask for the address of the account glab
-      uses there; glab sends them where its own configuration for that name
-      points.
+      and for open issues and the issues you pinned, which also ask for the
+      address of the account glab uses there; glab sends them where its own
+      configuration for that name points. Leftovers sends up to 100 branch
+      names per clone, over https to the clone's own host and port, after
+      GitLab confirmed the project's address there; glab follows a redirect
+      from that address to another host, branch names and glab's token
+      included.
     anchors:
       - code: internal/core.Board.gitlabDemandLocked
       - code: internal/core.Board.lookupsLocked
@@ -813,6 +1008,33 @@ facts:
         is: "time.Minute"
       - test: internal/adapters/gitlab.TestOpenIssuesAsksOnlyCheckedHosts
       - test: internal/adapters/gitlab.TestOpenIssuesRateLimitBacksOff
+      - code: internal/adapters/gitlab.Provider.Evidence
+      - code: internal/adapters/gitlab.endpointOf
+      - test: internal/adapters/gitlab.TestEvidenceCallsOnlyGlabsOwnEndpoint
+      - test: internal/adapters/gitlab.TestOneReaderForGlabsRoute
+      - code: internal/adapters/gitlab.Provider.evidenceCall
+      - test: internal/adapters/gitlab.TestEvidenceKeepsBranchNamesOutOfTheArguments
+      - code: internal/adapters/gitlab.Provider.bindProject
+      - code: internal/adapters/gitlab.Provider.instanceOf
+      - code: internal/adapters/gitlab.PlainRemote
+      - code: internal/adapters/gitlab.PortedRemote
+      - code: internal/leftover.Names
+      - value: internal/leftover.MaxNames
+        is: "100"
+      - value: internal/adapters/gitlab.evidenceBranches
+        is: "50"
+      - value: internal/adapters/gitlab.evidencePages
+        is: "4"
+      - test: internal/adapters/gitlab.TestEvidenceGoesToOnePinnedEndpoint
+      - test: internal/adapters/gitlab.TestEvidenceChecksEveryAnswersInstance
+      - code: internal/adapters/gitlab.Provider.readRoute
+      - code: internal/adapters/gitlab.glabRoute.env
+      - test: internal/adapters/gitlab.TestPinsGoOnlyToARouteAnAnswerVerified
+      - test: internal/adapters/gitlab.TestPinsNeverGoWithoutAVerifiedHTTPSRoute
+      - code: internal/adapters/gitlab.Provider.fitPins
+      - code: internal/adapters/gitlab.Provider.verifiedFor
+      - test: internal/adapters/gitlab.TestPinsTakeNoExtraCallAndTakeTurns
+      - test: internal/adapters/gitlab.TestAComplexityErrorHalvesTheHostsPinRoom
 
   - id: no-traffic-flags
     text: >-
@@ -852,7 +1074,8 @@ facts:
       while a session needs a host that is not github.com, `glab auth status`
       runs for it about once a minute until the check passes, then about every
       eight minutes. For a host glab is logged in to, sitboard also runs `glab
-      config get --host <host> subfolder`, which reads glab's own config.
+      config get --host <host>` for `subfolder`, `api_protocol` and
+      `api_host`, which read glab's own config.
     short: >-
       **glab.** sitboard runs your own `glab`; with glab not installed it runs
       none. `glab version` runs when sitboard starts (and each minute while it
@@ -862,6 +1085,7 @@ facts:
     anchors:
       - code: internal/adapters/gitlab.findGlab
       - code: internal/adapters/gitlab.Provider.probeNow
+      - code: internal/adapters/gitlab.Provider.readRoute
       - code: internal/core.Board.StartGitLabProbe
       - value: internal/core.hostEvery
         is: time.Minute
@@ -979,31 +1203,43 @@ facts:
       about the folder they ran in (for at most 32 further folders named only by issue commands): which
       repository, branch and remotes it is in, with the remotes' fetch and
       push addresses, and whether `gh` has a default repository set there;
-      for Leftovers, about the worktrees, local and origin
-      branches and stashes of the repositories on the board and the local
-      status of the worktrees that could be leftovers and of a main checkout
-      where an idle session sits (read only: no fetch, no lock), every 10
-      minutes, or sooner when the board sees a merge or a listed session
+      for Leftovers, about the repositories on the board (their worktrees,
+      local and origin branches, stashes and which commits contain which,
+      their hooks path and `hook.*.event` settings, `core.ignoreCase` and
+      whether they are partial clones) and the local status of the worktrees
+      that could be leftovers and of a main checkout where an idle session
+      sits, while sitboard itself looks on disk at each repository's git
+      folder (its worktree records, the files git keeps for an operation
+      under way, its hooks folder) and at each such worktree's folder (which
+      disk it is on and, when the repository ignores case, whether its `.git`
+      entry also answers as `.GIT`), all read only (no fetch, no lock), every
+      10 minutes, or sooner when the board sees a merge or a listed session
       changes (at most once a minute); `ps` for when the `claude` and `codex`
       processes started; `lsof` (on Linux `/proc`) for each of your processes'
       parent and working folder, kept in memory for that look only; and, with
       agterm, `agtermctl` for its windows, workspaces, sessions and their
       events. Stash messages, file names from `git status`, which process
       works where and commit ids stay in memory: they are not served, written
-      to disk or logged.
+      to disk or logged, except a merged pull or merge request's head in the Leftovers
+      remove line, for the page to show.
     short: >-
       It also asks `git` about each session's folder and some folders a
       session's own issue commands ran in (repository, branch, the remotes' fetch and push addresses and `gh`'s default repository there); for leftovers, every 10 minutes or sooner, about the
       worktrees, branches and stashes of the repositories on the board and the
       local status of the worktrees that could be leftovers and of a main
-      checkout where an idle session sits (read only: no fetch, no lock); `ps`
+      checkout where an idle session sits, with their hook and case
+      settings, and looks itself on disk at the repositories' git folders
+      (worktree records, operation files, hooks) and those worktrees' folders
+      (their disk, a `.git` / `.GIT` case test), all read only (no fetch, no
+      lock); `ps`
       for when the `claude` and `codex` processes started; `lsof` (on Linux
       `/proc`) for each of your processes' parent and working folder, kept for
       that look only; and,
       with agterm, `agtermctl` for its windows, workspaces, sessions and their
       events. Stash messages, file names from `git status`, which process
       works where and commit ids stay in memory: they are not served, written
-      to disk or logged.
+      to disk or logged, except a merged pull or merge request's head in the Leftovers
+      remove line, for the page to show.
     brief: >-
       It asks `git`, `ps`, `lsof` and, with agterm, `agtermctl` about your projects: each session's folder and the folders its issue commands ran in (repository, branch, the remotes' fetch and push addresses, `gh`'s default repository), the worktrees, branches and stashes behind Leftovers, when processes started and where they work, and agterm's windows, workspaces, sessions and events. This is a summary; the full list is under Privacy.
     anchors:
@@ -1021,6 +1257,14 @@ facts:
         is: "32"
       - code: internal/core.Board.touchFolderLocked
       - code: internal/core.Board.linkIssuesLocked
+      - code: internal/adapters/gitsrc.resolver.Inventory
+      - code: internal/adapters/gitsrc.resolver.refHook
+      - code: internal/adapters/gitsrc.resolver.ignoreCase
+      - code: internal/adapters/gitsrc.operation
+      - code: internal/adapters/gitsrc.accountFor
+      - code: internal/leftover.VolumeOf
+      - code: internal/leftover.TellsCase
+      - code: internal/leftover.caseBlind
 
   - id: tmux-reads
     text: >-
@@ -1031,8 +1275,10 @@ facts:
       a tmux socket it checks that the socket is yours, in a folder of yours
       that nobody else can write to (a socket directly in a shared folder such
       as `/tmp` gets no tmux jump), and it runs `tmux` by the absolute path it
-      found at start (in a folder owned by you or root that nobody else can
-      write to), giving it nothing from its environment but `PATH`. It keeps
+      found at start (the program file is in a folder owned by you or root that
+      nobody else can write to; the folder on your `PATH` that links to it may
+      be one your group can write, as Homebrew's is), giving it nothing from
+      its environment but `PATH`. It keeps
       the pane's terminal and the session process's id and start time in
       memory, never on disk, to check them again when you click. When you
       jump, it asks `tmux` for that server's panes and clients, and reads the
@@ -1044,8 +1290,9 @@ facts:
       pane's own socket and never starting a server, whether the pane shows the
       session's terminal; only then does the card offer the tmux jump. It talks
       only to a socket that is yours, in a folder of yours that nobody else can
-      write to, and runs `tmux` from a folder owned by you or root, with
-      nothing from its environment but `PATH`. When you jump, it reads the
+      write to, and runs `tmux` from a program folder owned by you or root
+      that nobody else can write to, with nothing from its environment but
+      `PATH`. When you jump, it reads the
       arguments and environment of the tmux client it is about to move and
       keeps only its agterm session id. The pane and the socket stay in memory
       and never reach the page.
@@ -1127,48 +1374,73 @@ facts:
       `~/.local/state/sitboard/state.json`; or the file given with `--state`)
       keeps which cards you have seen, the folders that group projects, the
       groupings you forgot, the folders you set to always or never group, the
-      issues you pinned (forge, host, repository and number, and when you
-      pinned each, and, once sitboard has learned from GitHub that one is
-      closed, when it first learned it), when
-      the newest list you marked read with "Caught up" was made, and, for each
-      catch-up item marked read whose own time is in the last 7 days, a hash
-      of the item's identity (not the identity itself) and that time; an item
-      older than 7 days is dropped on the next save, and so is a pinned issue
-      sitboard learned was closed more than 7 days before. A file of sitboard
-      0.4.0 or earlier loses its catch-up marker and the items it kept as
-      unread the first time this version opens it. The file's version follows
-      what it holds: while it holds a pin it is written as version 4, which
-      sitboard 0.5.x and earlier refuse to open; with no pin but items marked
-      read, as version 3, which sitboard 0.4.0 and earlier refuse to open;
-      with neither but a folder set to always or never group, as version 2;
-      otherwise as version 1. A
-      running board that can write the lock file writes its process number and
-      machine name there, and a clean stop empties it; when it can only read
-      the lock file, it writes nothing there and leaves what was in it. With
-      `--no-state` it writes none of these. These are sitboard's own writes:
-      the `gh` and `glab` it runs keep their own files as they always do.
+      issues you pinned (forge, host, repository and number, for GitLab also
+      the subfolder GitLab is served under, and when you pinned each, and,
+      once sitboard has learned from GitHub that one is closed, when it first
+      learned it), when the newest list you marked read with "Caught up" was
+      made, and, for each catch-up item marked read whose own time is in the
+      last 7 days, a hash of the item's identity (not the identity itself) and
+      that time; an item older than 7 days is dropped on the next save, and so
+      is a pinned issue sitboard learned was closed more than 7 days before. A
+      file of sitboard 0.4.0 or earlier loses its catch-up marker and the
+      items it kept as unread the first time this version opens it. The file's
+      version follows what it holds: while it holds a pin it is written as
+      version 4, which sitboard 0.5.x and earlier refuse to open; with no pin
+      but items marked read, as version 3, which sitboard 0.4.0 and earlier
+      refuse to open; with neither but a folder set to always or never group,
+      as version 2; otherwise as version 1. A running board that can write the
+      lock file writes its process number and machine name there, and a clean
+      stop empties it; when it can only read the lock file, it writes nothing
+      there and leaves what was in it. When you start an agent on an issue in
+      a terminal, it writes a start ticket: a file private to your account
+      holding the folder, the repository, the issue number and your choices of
+      tool, mode and worktree, in `~/Library/Application
+      Support/sitboard/starts/` on macOS or `~/.local/state/sitboard/starts/`
+      on Linux (under your home folder, whatever `--state` or
+      `$XDG_STATE_HOME` say). A ticket is accepted for two minutes. The new
+      session deletes it as it reads it; sitboard removes it two minutes after
+      the terminal answered if nothing read it, and, when sitboard starts, removes
+      the expired ones and the others when they expire; a removal that fails
+      leaves a file that is no longer accepted. With `--no-state` it writes none of these.
+      These are sitboard's own writes: the `gh` and `glab` it runs keep their
+      own files as they always do.
+      Besides its own files, the board deletes nothing; `sitboard leftovers
+      remove`, a line the Leftovers sheet offers and you run yourself, deletes
+      the one worktree and branch it names (with `git worktree remove`, and
+      `git update-ref -d` at the merged head, dropping the branch's settings
+      or, when git could not, printing the one git line that does), and
+      nothing else.
     short: >-
-      **Two small files of its own**: `state.json` (saved through a temporary
-      file beside it), which keeps which cards you have seen, which folders
-      group projects, which groupings you forgot, which folders you set to
-      always or never group, the issues you pinned (forge, host, repository
-      and number, when you pinned each, and when sitboard first learned from
-      GitHub that one is closed), when the newest list you marked read with "Caught
-      up" was made, and, for each catch-up item marked read whose own time is
-      in the last 7 days, a hash of the item's identity (not the identity
-      itself) and that time (while it holds a pin it is written as version 4,
-      which sitboard 0.5.x and earlier refuse to open); and beside it
-      `state.json.lock`, which
-      keeps one board per state file: a running sitboard that can write it
-      writes only its process number and machine name there, and a clean stop
-      empties it; one that can only read it writes nothing there and leaves
-      what was in it. Both are kept in your user folder
-      (`~/Library/Application Support/sitboard/` on macOS,
+      **Small files of its own**: `state.json` (saved through a temporary file
+      beside it), which keeps which cards you have seen, which folders group
+      projects, which groupings you forgot, which folders you set to always or
+      never group, the issues you pinned (forge, host, repository and number,
+      when you pinned each, and when sitboard first learned from GitHub that
+      one is closed), when the newest list you marked read with "Caught up"
+      was made, and, for each catch-up item marked read whose own time is in
+      the last 7 days, a hash of the item's identity (not the identity itself)
+      and that time (while it holds a pin it is written as version 4, which
+      sitboard 0.5.x and earlier refuse to open); and beside it
+      `state.json.lock`, which keeps one board per state file: a running
+      sitboard that can write it writes only its process number and machine
+      name there, and a clean stop empties it; one that can only read it
+      writes nothing there and leaves what was in it. Both are kept in your
+      user folder (`~/Library/Application Support/sitboard/` on macOS,
       `~/.local/state/sitboard/` on Linux unless `$XDG_STATE_HOME` says
       otherwise), unless you give sitboard another file with `--state`, which
       puts the lock file beside that one. At start it checks that folder can
-      be written with an empty temporary file it removes. With `--no-state` it
+      be written with an empty temporary file it removes. When you start an
+      agent on an issue in a terminal, it also writes a start ticket private
+      to your account (the folder, the repository, the issue number and your
+      choices) in `~/Library/Application Support/sitboard/starts/` on macOS or
+      `~/.local/state/sitboard/starts/` on Linux; the new session deletes it
+      as it reads it; it is accepted for two minutes, and sitboard then
+      removes it if nothing read it. With `--no-state` it
       writes none of these. The `gh` and `glab` it runs keep their own files.
+      Besides its own files, the board deletes nothing; `sitboard leftovers
+      remove`, a line the
+      Leftovers sheet offers and you run yourself, deletes the one worktree
+      and branch it names, and nothing else.
     keeps: [can only read]
     anchors:
       - code: internal/state.document
@@ -1187,6 +1459,10 @@ facts:
       - test: internal/state.TestPinRetention
       - test: internal/state.TestLockNamesNoOneWhenTheHolderCannotWrite
       - test: cmd/sitboard.TestNoStateWritesNothing
+      - code: internal/leftover.Remove
+      - code: internal/launch.Dir
+      - test: internal/launch.TestExpireRemovesTheTicketWhenItsTimeIsUp
+      - test: cmd/sitboard.TestServerSweepsOldTicketsWhenItStarts
 
   - id: page-gets
     text: >-
@@ -1203,7 +1479,11 @@ facts:
       the artifacts a session published, and, for Leftovers, the home-relative
       worktree and clone paths and branch names of merged work still on the
       machine, counts of held-back items by reason and when that list was
-      made, the project each card belongs to, each card's id (the tool's name and the session's own id, such as
+      made, and the lines to copy for each, built from those paths and names:
+      the `sitboard leftovers remove` line (with the merged pull or merge request's
+      head commit id and the path of the sitboard binary, home-relative or,
+      outside the home folder, as it is, such as `/opt/homebrew/bin/sitboard`)
+      or plain git lines and why they are given instead, the project each card belongs to, each card's id (the tool's name and the session's own id, such as
       `claude:` and Claude Code's session id) and, with agterm, the agterm
       session id of its terminal, plus derived fields such as states, whether a session is live, its parent session, seen and attention marks, times,
       model ids and effort levels, token counts and the estimated cost at API
@@ -1221,9 +1501,9 @@ facts:
       their owner or GitLab group, of agterm workspaces), titles (of sessions,
       pull and merge requests and artifacts), which hold whatever words they
       were given, home-relative folder paths, pull request and merge request checks, review or approval and draft flags, the GitLab status line, pull request, merge request and artifact links, the issues they close or looked at (each with its forge, host, repository, number, link and which of the two), each card's id (the tool and the session's own id), the project it belongs to and, with agterm, its terminal's session id, and derived fields such as states, whether a session is live, its parent session, seen and attention marks, checks, times, model ids, effort levels, token counts,
-      estimated costs, counts and versions; for leftovers, the home-relative paths and branch names of merged work still on the machine, counts of held-back items by reason and when that list was made.
+      estimated costs, counts and versions; for leftovers, the home-relative paths and branch names of merged work still on the machine, counts of held-back items by reason, when that list was made, and the lines to copy that remove them (which name the merged head's commit id and where the sitboard binary is).
     brief: >-
-      The page gets names, titles, folder paths, states, times, models, effort levels, token counts and cost estimates, card and terminal ids, the project a card belongs to, parent sessions and attention marks, pull and merge request titles, links, checks and review states, the issues they close or looked at (forge, host, repository, number, link and which), the GitLab status line, artifact titles and links, Leftovers paths, branch names and hold counts, and the versions of the tools it reads; never the text of prompts and replies, file contents or whole tool results. A name or a title holds whatever words it was given: an artifact's title, for one, is what the session's publish reported. This is a summary; the full list is under Privacy.
+      The page gets names, titles, folder paths, states, times, models, effort levels, token counts and cost estimates, card and terminal ids, the project a card belongs to, parent sessions and attention marks, pull and merge request titles, links, checks and review states, the issues they close or looked at (forge, host, repository, number, link and which), the GitLab status line, artifact titles and links, Leftovers paths, branch names, hold counts and lines to copy, and the versions of the tools it reads; never the text of prompts and replies, file contents or whole tool results. A name or a title holds whatever words it was given: an artifact's title, for one, is what the session's publish reported. This is a summary; the full list is under Privacy.
     anchors:
       - value: internal/state.MaxGroupingSettings
         is: "200"
@@ -1283,6 +1563,9 @@ facts:
       - field: Leftover.projectId
       - field: Leftover.pullRequest
       - field: Leftover.waiting
+      - field: Leftover.removeCommand
+      - field: Leftover.notSafe
+      - field: Leftover.gitLines
       - field: LeftoverPart.branch
       - field: LeftoverPart.cardId
       - field: LeftoverPart.idleSince
@@ -1418,13 +1701,18 @@ facts:
       page. So does the list of the GitLab hosts the page may link to: each
       with its web port, if the address has one, and the subfolder glab has
       for it (as in `example.com:8443/gitlab`), which the page's link check
-      requires the project's address to start with.
+      requires the project's address to start with. The snapshot and the
+      Leftovers list also carry, for each GitLab host the list asked, an
+      opaque token, random per run, that changes when that host's login
+      changes, so the page drops the GitLab rows it holds from that login.
     anchors:
       - field: Project.repoHost
       - field: PullRequest.host
       - field: Issue.host
       - field: Snapshot.gitlabHosts
       - field: SourceStatus.detail
+      - field: Snapshot.gitlabGenerations
+      - field: Leftovers.gitlabGenerations
 
   - id: page-codex
     joins: true
@@ -1453,22 +1741,22 @@ facts:
       of them you pinned (listed first), and the pinned issues that are not
       among them, with their number, link and the cards whose open pull or
       merge request closes them: on GitHub, "closed" once sitboard has
-      learned that one is, and, once GitHub has answered for one, what it answered (title, milestone and
+      learned that one is, and, once its forge has answered for one, what it answered (title, milestone and
       its due date, labels, when it was last updated, and whether it is open
-      or closed); on GitLab nothing more, as nothing is asked of GitLab for
-      them.
+      or closed), and whether a pin is one sitboard 0.6.0 saved, which has
+      its own row with its number and link only.
       It also gets whether the pins are
       kept only for this run (as with `--no-state`). When an issue look finds
       the GitHub login, or a GitLab host's login, gone, they leave the page.
     short: >-
       For the Issues panel, the page gets the open issues of your projects'
       repositories, read only: up to 30 per repository with their number,
-      title, link, milestone and its due date, labels, when each was last updated, whether you pinned it and which agents are on it or looked at it, each repository's open count, for each project and the board how many listed issues have no agent seen, whether the pins are saved, plus the issues you pinned that are not among them: their number and link, the agents whose open pull or merge request closes them, and on GitHub whether it is closed, as last recorded, and, once it has answered for one, its title, milestone and due date, labels and when it was last updated. A title
+      title, link, milestone and its due date, labels, when each was last updated, whether you pinned it and which agents are on it or looked at it, each repository's open count, for each project and the board how many listed issues have no agent seen, whether the pins are saved, plus the issues you pinned that are not among them: their number and link, the agents whose open pull or merge request closes them, on GitHub whether it is closed, as last recorded, and, once its forge has answered for one, its title, milestone and due date, labels, when it was last updated and whether it is closed. A title
       holds whatever words it was given, cleaned and shortened; they are kept
       in memory only, and they leave the page when an issue look finds the
       GitHub login, or a GitLab host's login, gone.
     brief: >-
-      The Issues panel lists the open issues of your projects' repositories (number, title, link, milestone, labels, update time, which agents are on or looked at each, your pin marks) with counts, and the issues you pinned outside the list, with what GitHub answered for them and whether pins are saved. It keeps them in memory and changes nothing on the forge. This is a summary; the full list is under Privacy.
+      The Issues panel lists the open issues of your projects' repositories (number, title, link, milestone, labels, update time, which agents are on or looked at each, your pin marks) with counts, and the issues you pinned outside the list, with what their forge answered for them and whether pins are saved. It keeps them in memory and changes nothing on the forge. This is a summary; the full list is under Privacy.
     anchors:
       - value: internal/model.MaxRepoIssues
         is: "30"
@@ -1485,7 +1773,7 @@ facts:
       - test: internal/core.TestPinThroughTheServer
       - test: internal/core.TestPinnedNumbersAreAskedInTheLookAndFillTheirRows
       - test: internal/core.TestTheForgesAnswerIsReportedToThePins
-      - test: internal/core.TestAGitLabPinIsNeverAskedNorReported
+      - test: internal/core.TestAGitLabPinIsAskedAndNeverReported
       - code: internal/state.closedMarkCounts
       - test: internal/state.TestAGitLabPinsClosedMarkGoesAndItsPinStays
       - test: internal/core.TestALostLoginShowsOnTheGitHubLineUntilALookAnswersAgain
@@ -1495,6 +1783,7 @@ facts:
       - field: Project.issuesNoAgent
       - field: Project.issuesKey
       - field: RepoIssues.key
+      - field: OpenIssue.legacy
       - field: IssueCount.known
       - field: IssueCount.open
       - field: IssuesSummary.state
@@ -1553,13 +1842,14 @@ facts:
   # ── Run ────────────────────────────────────────────────────────────────────
   - id: flags
     text: >-
-      Flags: `--port`, `--no-open`, `--no-github` (run no `gh`),
-      `--no-gitlab` (run no `glab`; with both, nothing goes to GitHub or
-      GitLab), `--roots` (only agents working under these folders), `--stale-after` (default `20m`), `--state <file>` (use
-      this state file instead of the default one), `--no-state` (keep seen
-      marks, what Catch-up marked read, pinned issues and groupings in memory
-      only), `--version`,
-      `--licenses` (sitboard's licence and the third-party notices).
+      Flags: `--port`, `--no-open`, `--no-github` (run no `gh`), `--no-gitlab`
+      (run no `glab`; with both, nothing goes to GitHub or GitLab), `--roots`
+      (only agents working under these folders), `--stale-after` (default
+      `20m`), `--state <file>` (use this state file instead of the default
+      one), `--no-state` (keep seen marks, what Catch-up marked read, pinned
+      issues and groupings in memory only, and write no start ticket),
+      `--version`, `--licenses` (sitboard's licence and the third-party
+      notices).
     anchors:
       - code: cmd/sitboard.parseArgs
 
@@ -1602,8 +1892,9 @@ facts:
   - id: req-glab
     text: >-
       Optional: [`glab`](https://gitlab.com/gitlab-org/cli) (tested with
-      1.131.0), logged in with `glab auth login` to each GitLab host,
-      gitlab.com included, for GitLab merge requests and issues.
+      1.131.0; how it sends pinned issues' numbers and the Leftovers calls
+      was checked with 1.133.0), logged in with `glab auth login` to each GitLab host,
+      gitlab.com included, for GitLab merge requests, issues and Leftovers.
     anchors:
       - value: internal/adapters/gitlab.testedVersions
         is: '[]string{"1.131.0"}'
@@ -1611,36 +1902,28 @@ facts:
   - id: req-agterm
     text: >-
       Optional: [agterm](https://github.com/umputun/agterm), for the one-click
-      jump to a session's terminal and better card titles.
+      jump to a session's terminal, better card titles, and the new session
+      of an agent you start on an issue.
     anchors:
       - code: internal/core.title
 
   - id: req-tmux
     text: >-
       Optional: tmux, for the same one-click jump to a session running in a
-      tmux pane.
+      tmux pane, and the new window of an agent you start on an issue.
     anchors:
       - test: internal/core.TestJumpTargetPrefersTheTmuxPane
 
   # ── Not there yet ──────────────────────────────────────────────────────────
   - id: not-yet-removal
-    text: "Removing leftovers: sitboard lists them, but removes nothing."
+    text: >-
+      Removing leftovers from the page, or a worktree that holds git-ignored
+      files: for an item with a local branch whose paths and names can be
+      written safely, sitboard offers a line to copy (for the latter plain
+      git), and runs none.
     anchors:
       - code: internal/leftover.Scan
 
-  - id: not-yet-gitlab-leftovers
-    text: "GitLab in Leftovers: Leftovers cover GitHub only."
-    anchors:
-      - code: internal/core.onlyGitHub
-
-  - id: not-yet-gitlab-pins
-    text: >-
-      Pinned GitLab issues that are not among the 30 listed, read from GitLab:
-      nothing is asked for them, so their rows show no title and no closed
-      state.
-    anchors:
-      - test: internal/core.TestAGitLabPinIsNeverAskedNorReported
-      - code: internal/core.Board.pinnedRowsLocked
 
   - id: not-yet-ce-approval
     text: Approval on GitLab Community Edition, which has no approval fields.
@@ -1753,14 +2036,14 @@ facts:
 sections:
   readme-intro: [what-it-is, finds-by-itself, says-unknown]
   readme-features: [card, gitlab-mrs, codex-sessions, critter, board-view, lanes-view, teams-view, project-tiles, catchup, issues, tap, spend, leftovers, jump]
-  privacy: [local-only, private-link, nothing-leaves, sends-github, sends-gitlab, no-traffic-flags, glab-runs, glab-env, reads-claude, reads-process, reads-tools, tmux-reads, codex-reads, writes, page-gets, page-derived, page-free-text, page-hosts, page-codex, page-issues, notifications, no-telemetry]
+  privacy: [local-only, private-link, nothing-leaves, sends-github, sends-gitlab, no-traffic-flags, glab-runs, glab-env, reads-claude, reads-process, reads-tools, tmux-reads, codex-reads, start-agent, writes, page-gets, page-derived, page-free-text, page-hosts, page-codex, page-issues, notifications, no-telemetry]
   site-privacy-intro: [runs-while]
   site-llms-more: [llms-columns, llms-title, llms-artifacts, llms-effort, needs-you, stale, one-board, says-unknown]
   site-meta: [site-tagline, site-meta-description, site-description, site-hero-meta, site-banner-tool, site-privacy-meta]
   readme-run: [flags]
   readme-lock: [one-board]
   readme-requirements: [req-agents, req-gh, req-glab, req-agterm, req-tmux]
-  readme-not-yet: [not-yet-removal, not-yet-gitlab-leftovers, not-yet-gitlab-pins, not-yet-ce-approval, not-yet-codex, not-yet-codex-apps]
+  readme-not-yet: [not-yet-removal, not-yet-ce-approval, not-yet-codex, not-yet-codex-apps]
 
 # The board's columns in the board's order (internal/contract.Columns), with
 # the words the page uses for them; the facts test checks both.

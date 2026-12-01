@@ -12,7 +12,6 @@ import (
 
 	"github.com/IZZY-Agency/sitboard/internal/contract"
 	"github.com/IZZY-Agency/sitboard/internal/model"
-	"github.com/IZZY-Agency/sitboard/internal/state"
 )
 
 // The issues revision (IssuesSummary.Rev) follows one rule: it moves when
@@ -50,7 +49,7 @@ func (b *Board) noteAnswerLocked(k model.ForgeRepo, ri model.RepoIssues) {
 // before their agents (issueAgentsLocked) are added. Callers hold b.mu.
 func (b *Board) servedRowsLocked(r model.ForgeRepo) contract.RepoIssues {
 	k := b.issueKey(r)
-	ri := pageRepoIssues(r, k.Key(), b.issues[k])
+	ri := pageRepoIssues(r, b.servedKeyLocked(r), b.issues[k])
 	ri.Pinned = b.pinnedRowsLocked(r, ri.Issues)
 	return ri
 }
@@ -90,18 +89,23 @@ func (b *Board) servedSigLocked(r model.ForgeRepo, pins string) string {
 // each one's served rows (servedSigLocked) and the links of the rows served
 // (listed: the listed rows, by issue). Callers hold b.mu.
 func (b *Board) noteServedLocked(repos []model.ForgeRepo, links issueLinks, listed map[issueRef]model.ForgeRepo) {
-	onBoard := map[model.ForgeRepo]bool{}
+	onBoard := map[pinRepo]model.ForgeRepo{} // its pins' repository -> its issueKey
 	for _, r := range repos {
-		onBoard[b.issueKey(r)] = true
+		if pr, ok := b.pinRepoLocked(r); ok {
+			onBoard[pr] = b.issueKey(r)
+		}
+		if lr, ok := b.legacyPinRepoLocked(r); ok { // a 0.6.0 key left as it is
+			onBoard[lr] = b.issueKey(r)
+		}
 	}
 	pinned := map[string]bool{}
 	pinsOf := map[model.ForgeRepo]string{} // by issueKey: its pins, for servedSigLocked
 	if b.opts.State != nil {
 		pins, closed := b.opts.State.Pins(), b.opts.State.PinsClosed()
 		for _, key := range slices.Sorted(maps.Keys(pins)) {
-			forge, host, path, _, ok := state.ParsePinKey(key)
-			k := model.ForgeRepo{Forge: model.Forge(forge), Host: host, Path: path}
-			if !ok || !onBoard[k] {
+			pr, _, ok := pinRepoOfKey(key)
+			k, here := onBoard[pr]
+			if !ok || !here {
 				continue // dormant: no row is served for it
 			}
 			pinned[key] = true
@@ -133,7 +137,7 @@ func (b *Board) noteServedLocked(repos []model.ForgeRepo, links issueLinks, list
 		if _, ok := listed[r]; ok {
 			return true
 		}
-		return pinned[state.PinKey(string(r.repo.Forge), r.repo.Host, r.repo.Path, r.number)]
+		return pinned[b.pinKeyOfLocked(r.repo, r.number)] || pinned[b.legacyPinKeyLocked(r.repo, r.number)]
 	}
 	sb.WriteString(links.signature(serves))
 	purge := b.issuesPurged != b.issuesSeenPurge // a purge since the last rebuild

@@ -31,6 +31,24 @@ func pinnedRowsOf(t *testing.T, b *Board, repo model.ForgeRepo) (listed, pinned 
 	return nil, nil
 }
 
+// setPin presses pin or unpin on repo's list as b serves it now (its
+// servedKeyLocked), as the page does.
+func setPin(b *Board, repo model.ForgeRepo, number int, pinned bool) error {
+	b.mu.Lock()
+	key := b.servedKeyLocked(repo)
+	b.mu.Unlock()
+	return b.SetIssuePin(repo, number, pinned, key, false)
+}
+
+// setLegacyPin is setPin naming the 0.6.0 pin of number (a row with
+// OpenIssue.Legacy).
+func setLegacyPin(b *Board, repo model.ForgeRepo, number int, pinned bool) error {
+	b.mu.Lock()
+	key := b.servedKeyLocked(repo)
+	b.mu.Unlock()
+	return b.SetIssuePin(repo, number, pinned, key, true)
+}
+
 func numbers(rows []contract.OpenIssue) []int {
 	var out []int
 	for _, r := range rows {
@@ -62,7 +80,7 @@ func TestSetIssuePin(t *testing.T) {
 	e, _ := newIssuesEnv(t)
 	e.board.tick()
 	rev := e.board.Snapshot().Issues.Rev
-	if err := e.board.SetIssuePin(model.GitHubRepo("Example-Org/Example-Repo"), 45, true); err != nil {
+	if err := setPin(e.board, model.GitHubRepo("Example-Org/Example-Repo"), 45, true); err != nil {
 		t.Fatal(err)
 	}
 	key := state.PinKey("github", "github.com", "example-org/example-repo", 45)
@@ -78,7 +96,7 @@ func TestSetIssuePin(t *testing.T) {
 		t.Fatalf("the list is of rev %d, the snapshot says %d", l.Rev, after)
 	}
 	e.clock.Set(e.clock.Now().Add(time.Minute))
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 45, true); err != nil {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 45, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.board.Snapshot().Issues.Rev; got != after {
@@ -87,14 +105,14 @@ func TestSetIssuePin(t *testing.T) {
 	if got := e.state.Pins(); !got[key].Equal(tNow) {
 		t.Fatalf("pinning again changed the time: %v", got)
 	}
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 45, false); err != nil {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 45, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(e.state.Pins()) != 0 || e.board.Snapshot().Issues.Rev <= after {
 		t.Fatalf("unpin: pins %v, rev %d", e.state.Pins(), e.board.Snapshot().Issues.Rev)
 	}
 	rev = e.board.Snapshot().Issues.Rev
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 45, false); err != nil || e.board.Snapshot().Issues.Rev != rev {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 45, false); err != nil || e.board.Snapshot().Issues.Rev != rev {
 		t.Fatalf("unpinning again: %v, rev %d -> %d", err, rev, e.board.Snapshot().Issues.Rev)
 	}
 }
@@ -116,14 +134,14 @@ func TestSetIssuePinRefusals(t *testing.T) {
 		"2^31":                            {model.GitHubRepo(exRepo), math.MaxInt32 + 1, ErrBadIssue},
 		"an unknown repository, number 0": {model.GitHubRepo("example-org/elsewhere"), 0, ErrBadIssue},
 	} {
-		if err := e.board.SetIssuePin(c.repo, c.n, true); !errors.Is(err, c.want) {
+		if err := setPin(e.board, c.repo, c.n, true); !errors.Is(err, c.want) {
 			t.Errorf("%s: %v, want %v", name, err, c.want)
 		}
 	}
 	if len(e.state.Pins()) != 0 || e.board.Snapshot().Issues.Rev != rev {
 		t.Fatalf("a refused pin changed something: %v", e.state.Pins())
 	}
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), math.MaxInt32, true); err != nil {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), math.MaxInt32, true); err != nil {
 		t.Fatalf("2^31-1: %v", err)
 	}
 }
@@ -132,7 +150,7 @@ func TestSetIssuePinRefusals(t *testing.T) {
 // none can be pinned.
 func TestSetIssuePinNeedsIssuesOn(t *testing.T) {
 	e := newEnv(t)
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 1, true); !errors.Is(err, ErrUnknownRepo) {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 1, true); !errors.Is(err, ErrUnknownRepo) {
 		t.Fatalf("err %v", err)
 	}
 }
@@ -147,7 +165,7 @@ func TestSetIssuePinCap(t *testing.T) {
 		}
 	}
 	rev := e.board.Snapshot().Issues.Rev
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 45, true); !errors.Is(err, ErrTooManyPins) {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 45, true); !errors.Is(err, ErrTooManyPins) {
 		t.Fatalf("err %v", err)
 	}
 	if e.board.Snapshot().Issues.Rev != rev || len(e.state.Pins()) != state.MaxPins {
@@ -165,7 +183,7 @@ func TestPinnedRows(t *testing.T) {
 	e.board.tick()
 	pin := func(repo string, n int) {
 		t.Helper()
-		if err := e.board.SetIssuePin(model.GitHubRepo(repo), n, true); err != nil {
+		if err := setPin(e.board, model.GitHubRepo(repo), n, true); err != nil {
 			t.Fatal(err)
 		}
 		e.clock.Set(e.clock.Now().Add(time.Minute))
@@ -228,7 +246,7 @@ func TestPinsUnsavedWithoutAStateFile(t *testing.T) {
 	})
 	b.applySync(busySession("a", tNow))
 	b.tick()
-	if err := b.SetIssuePin(model.GitHubRepo(exRepo), 45, true); err != nil {
+	if err := setPin(b, model.GitHubRepo(exRepo), 45, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(mem.Pins()) != 1 || !b.pinsUnsavedLocked() {
@@ -239,10 +257,10 @@ func TestPinsUnsavedWithoutAStateFile(t *testing.T) {
 	}
 }
 
-// A GitLab pin is keyed by the board's issueKey: the mount exactly, the path
-// under it in lower case. So a pin set through one case of what follows the
-// mount marks the row the forge listed under another (the checkout's), and
-// the stored key is "gitlab|<site>|tools/group/app#5".
+// A GitLab pin is keyed by its site and mount apart from the path under the
+// mount, which is in lower case (#182). So a pin set through one case of what
+// follows the mount marks the row the forge listed under another (the
+// checkout's), and the stored key is "gitlab|<site>/tools|group/app#5".
 func TestGitLabPinOnAMountedHostMatchesItsRow(t *testing.T) {
 	mixed := model.GitLabRepo(glHost, "tools/Group/App")
 	gl := &fakeIssues{by: map[model.ForgeRepo]model.RepoIssues{mixed: sampleIssues(mixed, 2, 6, 5)}}
@@ -257,13 +275,13 @@ func TestGitLabPinOnAMountedHostMatchesItsRow(t *testing.T) {
 	e.board.tick() // the host check runs: its mount is "tools"
 	e.clock.Set(tNow.Add(contract.IssuesFreshFor))
 	e.board.tick() // the look asks GitLab
-	if err := e.board.SetIssuePin(model.GitLabRepo(glHost, "tools/group/APP"), 5, true); err != nil {
+	if err := setPin(e.board, model.GitLabRepo(glHost, "tools/group/APP"), 5, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.state.Pins(); len(got) != 1 || got[state.PinKey("gitlab", glHost, "tools/group/app", 5)].IsZero() {
+	if got := e.state.Pins(); len(got) != 1 || got[state.PinKey("gitlab", glHost+"/tools", "group/app", 5)].IsZero() {
 		t.Fatalf("pins %v", got)
 	}
-	if err := e.board.SetIssuePin(model.GitLabRepo(glHost, "Tools/group/app"), 5, true); !errors.Is(err, ErrUnknownRepo) {
+	if err := setPin(e.board, model.GitLabRepo(glHost, "Tools/group/app"), 5, true); !errors.Is(err, ErrUnknownRepo) {
 		t.Fatalf("another mount spelling: %v", err)
 	}
 	listed, pinned := pinnedRowsOf(t, e.board, mixed)

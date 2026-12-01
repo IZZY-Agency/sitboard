@@ -29,7 +29,7 @@ type gatedIssues struct {
 	withErr bool
 }
 
-func (g *gatedIssues) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (g *gatedIssues) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	g.mu.Lock()
 	gate := g.gate
 	g.asked = append(g.asked, slices.Clone(repos))
@@ -375,7 +375,7 @@ func TestAnAnswerForAProjectThatLeftDuringTheLookIsNotKept(t *testing.T) {
 // might that lost its login after a good chunk.
 type rowsAndLost struct{}
 
-func (rowsAndLost) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (rowsAndLost) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	var out []model.RepoIssues
 	for _, r := range repos {
 		out = append(out, model.RepoIssues{Repo: r, State: model.RepoIssuesOK, Open: 9, List: []model.OpenIssue{{Number: 1, Title: "private"}}})

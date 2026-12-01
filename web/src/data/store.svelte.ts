@@ -330,7 +330,7 @@ export class BoardState {
    * (ctx.retry presses it again); one of a replaced press says nothing.
    */
   pinIssue(req: IssuePinRequest, ctx: { issue?: string; retry?: () => void } = {}): Promise<boolean> {
-    const k = `${req.forge}|${req.host}|${req.repo}#${req.number}`;
+    const k = `${req.forge}|${req.host}|${req.repo}#${req.number}${req.legacy ? '@0.6.0' : ''}`;
     this.#pinLatest.set(k, req);
     const latest = () => this.#pinLatest.get(k) === req;
     const prev = this.#pinning.get(k) ?? Promise.resolve();

@@ -98,6 +98,31 @@ func TestWorktreeBelongsToMainRepo(t *testing.T) {
 	}
 }
 
+// L9: Linked says a folder is a linked worktree (git's folder for it is not
+// the common one), also for a worktree of a bare repository, which git
+// resolves to itself as its main root.
+func TestResolveSaysALinkedWorktree(t *testing.T) {
+	repo := newRepo(t)
+	wt := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+"-wt")
+	git(t, repo, "worktree", "add", "-q", "-b", "feature/x", wt)
+	t.Cleanup(func() { _ = os.RemoveAll(wt) })
+	bare := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+".git")
+	git(t, filepath.Dir(repo), "clone", "-q", "--bare", repo, bare)
+	t.Cleanup(func() { _ = os.RemoveAll(bare) })
+	bareWT := filepath.Join(filepath.Dir(repo), filepath.Base(repo)+"-bare-wt")
+	git(t, bare, "worktree", "add", "-q", "-b", "feature/y", bareWT)
+	t.Cleanup(func() { _ = os.RemoveAll(bareWT) })
+	for dir, linked := range map[string]bool{repo: false, wt: true, bareWT: true} {
+		r, err := New(Options{}).Resolve(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Linked != linked {
+			t.Errorf("%s: Linked = %v; want %v", dir, r.Linked, linked)
+		}
+	}
+}
+
 func TestDetachedHeadBranchUnknown(t *testing.T) {
 	repo := newRepo(t)
 	git(t, repo, "checkout", "-q", "--detach")
@@ -149,6 +174,20 @@ func TestFolderOutsideRepo(t *testing.T) {
 	}
 	if r.Root != dir || r.MainRoot != dir || r.Remote.Key() != "" || r.Branch.OK {
 		t.Fatalf("got %+v", r)
+	}
+}
+
+// A folder git reads as in no repository is an error with no checkout
+// listing, never an empty answer: it may be a known repository's that git
+// cannot read for now, whose checkouts are then not known (#160 review 3:
+// 17).
+func TestInventoryOutsideRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	inv, err := NewInventory(Options{}).Inventory(context.Background(), t.TempDir())
+	if err == nil || inv.WorktreesListed {
+		t.Fatalf("a folder in no repository: %v, listed %v", err, inv.WorktreesListed)
 	}
 }
 
@@ -230,15 +269,25 @@ func TestInventorySlug(t *testing.T) {
 		{"elsewhere", "", [][]string{{"remote.origin.url", "git@example.com:example-org/app.git"}}},
 		{"gitlab.com", "", [][]string{{"remote.origin.url", "https://gitlab.com/example-group/sub/app.git"}}},
 		{"gitlab ssh port", "", [][]string{{"remote.origin.url", "ssh://git@example.com:2222/example-group/app.git"}}},
+		{"gitlab ssh port 22", "", [][]string{{"remote.origin.url", "ssh://git@example.com:22/example-group/app.git"}}},
+		{"git port", "", [][]string{{"remote.origin.url", "git://example.com:9419/example-group/app.git"}}},
+		{"git port 9418", "", [][]string{{"remote.origin.url", "git://example.com:9418/example-group/app.git"}}},
 		{"web port kept", "", [][]string{{"remote.origin.url", "https://gitlab.example.com:8443/example-group/app.git"}}},
 		{"web port 443 written out", "", [][]string{{"remote.origin.url", "https://gitlab.example.com:443/example-group/app.git"}}},
 		{"subfolder in the path", "", [][]string{{"remote.origin.url", "https://example.com/gitlab/example-group/app.git"}}},
+		{"github three parts with a web port", "", [][]string{{"remote.origin.url", "https://github.com:8443/example-org/app/extra.git"}}}, // github.com is never a GitLab host, port or not
 		{"github three parts", "", [][]string{{"remote.origin.url", "https://github.com/example-org/app/extra.git"}}},
 		{"local path", "", [][]string{{"remote.origin.url", "/srv/git/app.git"}}},
+		// Named in a form Leftovers never asks about: unclear, not left out.
+		{"plain http", "", [][]string{{"remote.origin.url", "http://gitlab.example.com/example-group/app.git"}}},
+		{"too deep", "", [][]string{{"remote.origin.url", "https://gitlab.example.com/gitlab/" + strings.Repeat("g/", 21) + "app.git"}}},
+		{"too deep scp", "", [][]string{{"remote.origin.url", "git@example.com:" + strings.Repeat("g/", 22) + "app.git"}}},
+		{"github too deep", "", [][]string{{"remote.origin.url", "https://github.com/" + strings.Repeat("g/", 22) + "app.git"}}},
 		{"two addresses", "", [][]string{{"remote.origin.url", "git@github.com:example-org/app.git"},
 			{"--add", "remote.origin.url", "git@github.com:example-org/fork.git"}}},
 		{"two addresses elsewhere", "", [][]string{{"remote.origin.url", "git@example.com:example-org/app.git"},
 			{"--add", "remote.origin.url", "git@example.com:example-org/fork.git"}}},
+		{"two local paths", "", [][]string{{"remote.origin.url", "/srv/git/app.git"}, {"--add", "remote.origin.url", "/srv/git/fork.git"}}},
 		{"pushurl ignored", "example-org/app", [][]string{
 			{"remote.origin.url", "git@github.com:example-org/app.git"}, {"remote.origin.pushurl", "git@github.com:example-org/fork.git"}}},
 		// The effective fetch address: insteadOf rewrites are followed both ways.
@@ -249,16 +298,20 @@ func TestInventorySlug(t *testing.T) {
 		{"pushInsteadOf ignored", "example-org/app", [][]string{
 			{"remote.origin.url", "https://github.com/example-org/app.git"}, {"url.https://example.com/.pushInsteadOf", "https://github.com/"}}},
 	}
-	// Resolve's Remote where it is not the slug: a remote the core may find
-	// on GitLab (it asks glab about the host); the inventory stays GitHub only.
+	// Resolve's Remote and the inventory's Origin where they are not the
+	// slug: a remote the core may find on GitLab (it asks glab about the host).
 	remotes := map[string]string{
 		"elsewhere":                  "gitlab:example.com/example-org/app",
 		"gitlab.com":                 "gitlab:gitlab.com/example-group/sub/app",
 		"gitlab ssh port":            "gitlab:example.com/example-group/app",
+		"gitlab ssh port 22":         "gitlab:example.com/example-group/app",
+		"git port":                   "gitlab:example.com/example-group/app",
+		"git port 9418":              "gitlab:example.com/example-group/app",
 		"web port kept":              "gitlab:gitlab.example.com:8443/example-group/app",
 		"web port 443 written out":   "gitlab:gitlab.example.com/example-group/app", // https's own port is no port
 		"subfolder in the path":      "gitlab:example.com/gitlab/example-group/app",
 		"rewritten away from GitHub": "gitlab:example.com/example-org/app",
+		"plain http":                 "gitlab:gitlab.example.com/example-group/app",
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -270,8 +323,12 @@ func TestInventorySlug(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if inv.Origin.Key() != c.slug {
-				t.Errorf("inventory slug %q, want %q", inv.Origin.Key(), c.slug)
+			wantInv := c.slug
+			if r, ok := remotes[c.name]; ok {
+				wantInv = r
+			}
+			if inv.Origin.Key() != wantInv {
+				t.Errorf("inventory origin %q, want %q", inv.Origin.Key(), wantInv)
 			}
 			// Resolve reads the same address the same way.
 			got, err := New(Options{}).Resolve(context.Background(), repo)
@@ -286,16 +343,26 @@ func TestInventorySlug(t *testing.T) {
 				t.Errorf("resolve remote %q, want %q", got.Remote.Key(), want)
 			}
 			// Only an ssh, git or scp-like GitLab address is bare.
-			wantBare := c.name == "elsewhere" || c.name == "gitlab ssh port"
+			wantBare := slices.Contains([]string{"elsewhere", "gitlab ssh port", "gitlab ssh port 22", "git port", "git port 9418"}, c.name)
 			if got.RemoteBare != wantBare {
 				t.Errorf("bare %v, want %v", got.RemoteBare, wantBare)
 			}
-			if inv.Origin.Forge != model.ForgeGitHub && !inv.Origin.IsZero() {
-				t.Errorf("inventory origin %+v: GitHub only", inv.Origin)
+			if inv.Origin != got.Remote || inv.OriginBare != got.RemoteBare || inv.OriginPlain != got.RemotePlain || inv.OriginUnclear != got.OriginUnclear {
+				t.Errorf("inventory origin %+v (bare %v, plain %v, unclear %v), resolve remote %+v (bare %v, plain %v, unclear %v): not the same",
+					inv.Origin, inv.OriginBare, inv.OriginPlain, inv.OriginUnclear, got.Remote, got.RemoteBare, got.RemotePlain, got.OriginUnclear)
 			}
-			// More than one address, one on GitHub: a GitHub repo whose
-			// name is unknown.
-			if want := c.name == "two addresses"; got.OriginUnclear != want {
+			// A plain http address keeps its name, and says it is plain:
+			// Leftovers never asks about it (#160 review 3: 22). So does an
+			// ssh or git one on a port of its own: GitLab's answer over https
+			// may be another instance's (#188 review 1: 2).
+			if want := slices.Contains([]string{"plain http", "gitlab ssh port", "git port"}, c.name); got.RemotePlain != want {
+				t.Errorf("plain %v, want %v", got.RemotePlain, want)
+			}
+			// More than one address, one on GitHub or GitLab: a repository
+			// whose name is unknown. So is a path past GitLab's limits (no
+			// name), but not on github.com.
+			unclear := []string{"two addresses", "two addresses elsewhere", "too deep", "too deep scp"}
+			if want := slices.Contains(unclear, c.name); got.OriginUnclear != want {
 				t.Errorf("resolve origin unclear %v, want %v", got.OriginUnclear, want)
 			}
 		})
@@ -523,8 +590,8 @@ func TestInventoryOfAPartialCloneIsAnError(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := newRepo(t)
-			if inv, err := NewInventory(Options{}).Inventory(context.Background(), repo); err != nil || !inv.WorktreesListed {
-				t.Fatalf("plain repo: %v, listed %v", err, inv.WorktreesListed)
+			if inv, err := NewInventory(Options{}).Inventory(context.Background(), repo); err != nil || !inv.WorktreesListed || !inv.OriginRead {
+				t.Fatalf("plain repo: %v, listed %v, origin read %v", err, inv.WorktreesListed, inv.OriginRead)
 			}
 			git(t, repo, "config", cfg[0], cfg[1])
 			inv, err := NewInventory(Options{}).Inventory(context.Background(), repo)
@@ -535,6 +602,11 @@ func TestInventoryOfAPartialCloneIsAnError(t *testing.T) {
 			// another.
 			if len(inv.Worktrees) != 1 || inv.Worktrees[0].Path != repo || !inv.WorktreesListed {
 				t.Fatalf("worktrees %+v, listed %v", inv.Worktrees, inv.WorktreesListed)
+			}
+			// It stopped before origin: what origin names is not known
+			// (#188 review 1: 8).
+			if inv.OriginRead {
+				t.Fatal("origin read")
 			}
 		})
 	}
@@ -680,6 +752,8 @@ func TestInventoryKeepsTheOriginWhenTheStashesFail(t *testing.T) {
 	r := &resolver{bin: "git", timeout: callTimeout, run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, args)
 		switch {
+		case slices.Contains(args, "rev-parse") && slices.Contains(args, "--git-path"):
+			return []byte("/r/.git/hooks\n"), nil
 		case slices.Contains(args, "rev-parse"):
 			return []byte("/r\n/r/.git\n/r/.git\n"), nil
 		case slices.Contains(args, "config"):
@@ -711,6 +785,8 @@ func TestInventoryKeepsTheOriginWhenTheStashesFail(t *testing.T) {
 func TestInventoryWithACutWorktreeListIsAnError(t *testing.T) {
 	r := &resolver{bin: "git", timeout: callTimeout, run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		switch {
+		case slices.Contains(args, "rev-parse") && slices.Contains(args, "--git-path"):
+			return []byte("/r/.git/hooks\n"), nil
 		case slices.Contains(args, "rev-parse"):
 			return []byte("/r\n/r/.git\n/r/.git\n"), nil
 		case slices.Contains(args, "config"):
@@ -764,15 +840,16 @@ func TestResolveTellsNoRepoFromNoAnswer(t *testing.T) {
 		originErr error
 		outside   bool
 	}{
-		"head unreadable": {revParse: []byte(dir + "\n" + dir + "/.git\n"), headErr: &runner.ExitError{Code: 128}},
+		"head unreadable": {revParse: []byte(dir + "\n" + dir + "/.git\n" + dir + "/.git\n"), headErr: &runner.ExitError{Code: 128}},
 		"no repo":         {revErr: plain, outside: true},
 		"broken pointer":  {revErr: &runner.ExitError{Code: 128, Stderr: []byte("fatal: gitfile does not point to a valid repository: " + dir + "/.git\n")}},
 		"not owned":       {revErr: &runner.ExitError{Code: 128, Stderr: []byte("fatal: detected dubious ownership in repository at '" + dir + "'\n")}},
 		"other exit":      {revErr: &runner.ExitError{Code: 1, Stderr: plain.Stderr}},
 		"one line":        {revParse: []byte(dir + "\n")},
-		"relative":        {revParse: []byte(dir + "\n.git\n")},
-		"origin unread":   {revParse: []byte(dir + "\n" + dir + "/.git\n"), originErr: &runner.ExitError{Code: 128, Stderr: []byte("fatal: bad config line 1\n")}},
-		"origin missing":  {revParse: []byte(dir + "\n" + dir + "/.git\n"), originErr: &runner.ExitError{Code: 2}, outside: false},
+		"two lines":       {revParse: []byte(dir + "\n" + dir + "/.git\n")},
+		"relative":        {revParse: []byte(dir + "\n" + dir + "/.git\n.git\n")},
+		"origin unread":   {revParse: []byte(dir + "\n" + dir + "/.git\n" + dir + "/.git\n"), originErr: &runner.ExitError{Code: 128, Stderr: []byte("fatal: bad config line 1\n")}},
+		"origin missing":  {revParse: []byte(dir + "\n" + dir + "/.git\n" + dir + "/.git\n"), originErr: &runner.ExitError{Code: 2}, outside: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &resolver{bin: "git", timeout: callTimeout, run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
@@ -1062,5 +1139,132 @@ func TestResolveTouch(t *testing.T) {
 	}
 	if _, err := r.ResolveTouch(ctx, "relative/dir"); err == nil {
 		t.Fatal("a relative folder gave an answer")
+	}
+}
+
+// A reference-transaction hook git would run when a branch is deleted: an
+// executable file in the hooks folder git resolves (core.hooksPath too), or
+// one set in the config. A file git would not run is none.
+func TestInventoryFindsAReferenceTransactionHook(t *testing.T) {
+	hook := func(t *testing.T, repo string) bool {
+		t.Helper()
+		inv, err := NewInventory(Options{}).Inventory(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inv.RefHook
+	}
+	write := func(t *testing.T, p string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := newRepo(t)
+	write(t, filepath.Join(repo, ".git", "hooks", "reference-transaction.sample"), 0o755)
+	write(t, filepath.Join(repo, ".git", "hooks", "pre-commit"), 0o755)
+	if hook(t, repo) {
+		t.Fatal("no reference-transaction hook here")
+	}
+	write(t, filepath.Join(repo, ".git", "hooks", "reference-transaction"), 0o644)
+	if hook(t, repo) {
+		t.Fatal("git does not run a hook that is not executable")
+	}
+	if err := os.Chmod(filepath.Join(repo, ".git", "hooks", "reference-transaction"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !hook(t, repo) {
+		t.Fatal("hooks folder")
+	}
+
+	repo = newRepo(t)
+	write(t, filepath.Join(repo, "my-hooks", "reference-transaction"), 0o755)
+	git(t, repo, "config", "core.hooksPath", "my-hooks")
+	if !hook(t, repo) {
+		t.Fatal("core.hooksPath")
+	}
+
+	repo = newRepo(t)
+	git(t, repo, "config", "hook.mirror.command", "true")
+	git(t, repo, "config", "hook.mirror.event", "reference-transaction")
+	if !hook(t, repo) {
+		t.Fatal("a hook set in the config")
+	}
+}
+
+// Final check, U1: LastStatus is one git process that says the branch, the
+// commit checked out, and whether anything is changed, untracked or ignored.
+func TestLastStatusReadsBranchHeadAndEntries(t *testing.T) {
+	repo := newRepo(t)
+	w := NewWriter(Options{})
+	ctx := context.Background()
+	read := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = testEnv()
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	tip, head := read("rev-parse", "HEAD"), read("symbolic-ref", "HEAD")
+	st, err := w.LastStatus(ctx, repo)
+	if err != nil || st.Head != head || st.Tip != tip || !st.Clean || st.Ignored != 0 {
+		t.Fatalf("fresh repo: %+v %v; want %s at %s, clean", st, err, head, tip)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte(".env\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := w.LastStatus(ctx, repo); err != nil || !st.Clean || st.Ignored != 1 {
+		t.Fatalf("ignored: %+v %v", st, err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "notes.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := w.LastStatus(ctx, repo); err != nil || st.Clean {
+		t.Fatalf("untracked: %+v %v", st, err)
+	}
+	git(t, repo, "checkout", "-q", "--detach")
+	if st, err := w.LastStatus(ctx, repo); err != nil || st.Head != "" || st.Tip != tip {
+		t.Fatalf("detached: %+v %v", st, err)
+	}
+}
+
+// Final check, U9: hooks switched off with a hooks path that is no folder
+// (core.hooksPath=/dev/null) mean no hook files; the inventory still reads
+// the repository, so its row stays.
+func TestInventoryReadsARepositoryWithHooksOff(t *testing.T) {
+	repo := newRepo(t)
+	git(t, repo, "config", "core.hooksPath", "/dev/null")
+	inv, err := NewWriter(Options{}).Inventory(context.Background(), repo)
+	if err != nil || len(inv.Worktrees) != 1 || inv.RefHook {
+		t.Fatalf("got %+v, %v; want the repository read, with no hook", inv, err)
+	}
+	git(t, repo, "config", "hook.mirror.event", "reference-transaction")
+	git(t, repo, "config", "hook.mirror.command", "true")
+	if inv, err := NewWriter(Options{}).Inventory(context.Background(), repo); err != nil || !inv.RefHook {
+		t.Fatalf("a hook set in the config: %v, RefHook %v", err, inv.RefHook)
+	}
+}
+
+// Final check, U4: the inventory says whether the repository ignores case.
+func TestInventoryReadsCoreIgnoreCase(t *testing.T) {
+	repo := newRepo(t)
+	for _, v := range []string{"true", "false"} {
+		git(t, repo, "config", "core.ignorecase", v)
+		inv, err := NewWriter(Options{}).Inventory(context.Background(), repo)
+		if err != nil || inv.IgnoreCase != (v == "true") {
+			t.Fatalf("core.ignorecase %s: IgnoreCase %v, %v", v, inv.IgnoreCase, err)
+		}
+	}
+	git(t, repo, "config", "--unset", "core.ignorecase")
+	if inv, err := NewWriter(Options{}).Inventory(context.Background(), repo); err != nil || inv.IgnoreCase {
+		t.Fatalf("unset: IgnoreCase %v, %v", inv.IgnoreCase, err)
 	}
 }

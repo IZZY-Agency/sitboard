@@ -24,7 +24,10 @@
 //     name. The only other word read from a Codex record is the effort
 //     (Agent.EffortWord), held to [a-z]{1,16}.
 //     Every path is home-relative ("~/..."). A folder outside the home folder
-//     is given by its base name only ("alpha", never "/srv/alpha").
+//     is given by its base name only ("alpha", never "/srv/alpha"). One
+//     exception: Leftover.RemoveCommand names this sitboard binary by its
+//     absolute path when it is not under the home folder (an install folder
+//     such as /usr/local/bin).
 package contract
 
 import (
@@ -41,7 +44,7 @@ import (
 
 // Version of the API. The page stops and shows "reload the page" when a
 // snapshot carries a different version than it was built for.
-const Version = 24
+const Version = 28
 
 // HTTP surface, all under one origin.
 const (
@@ -61,6 +64,12 @@ const (
 	PathGroupingSetting = "/api/v1/grouping/setting"
 	// POST IssuePinRequest: pin or unpin an issue of a repository Issues lists.
 	PathIssuePin = "/api/v1/issues/pin"
+	// GET: IssueStartOptions, what a start of an agent on an issue can use now.
+	PathIssueStartOptions = "/api/v1/issues/start/options"
+	// POST IssueStartRequest: IssueStarted. Opens a new terminal session that
+	// shows the start command and waits for Enter, or answers the command to
+	// copy.
+	PathIssueStart = "/api/v1/issues/start"
 )
 
 // ArtifactURLPattern is the only form of Artifact.URL: a claude.ai artifact
@@ -380,6 +389,27 @@ const (
 // LeftoverKinds lists every leftover kind.
 var LeftoverKinds = []LeftoverKind{LeftoverWorktree, LeftoverBranch, LeftoverSession, LeftoverRemoteBranch}
 
+// NotSafeReason says why a row with a local branch is not offered the remove
+// command (Leftover.RemoveCommand), only plain git lines. When several apply,
+// the first in NotSafeReasons order is given.
+type NotSafeReason string
+
+const (
+	NotSafeInUse      NotSafeReason = "inUse"      // a finished session still sits in the worktree
+	NotSafeIgnored    NotSafeReason = "ignored"    // the worktree holds git-ignored entries (LeftoverPart.Ignored)
+	NotSafeNoHead     NotSafeReason = "noHead"     // no merged head is known for the row
+	NotSafeBehind     NotSafeReason = "behind"     // the branch's tip is a commit before the merged head, not the head
+	NotSafeOtherDisk  NotSafeReason = "otherDisk"  // the worktree is not on the main checkout's disk, or that cannot be told
+	NotSafeName       NotSafeReason = "name"       // a branch or checkout name of the repository is not plain ASCII
+	NotSafeHook       NotSafeReason = "hook"       // git may run a reference-transaction hook in the repository when a branch is deleted
+	NotSafeNamesake   NotSafeReason = "namesake"   // another branch or checkout name differs from the branch's only in case
+	NotSafeIgnoreCase NotSafeReason = "ignoreCase" // the repository ignores case (core.ignoreCase) on a worktree file system that tells cases apart, or that cannot be told
+	NotSafeNoCommand  NotSafeReason = "noCommand"  // the command cannot be written safely (this binary's path)
+)
+
+// NotSafeReasons lists every reason, in the order the first that applies is given.
+var NotSafeReasons = []NotSafeReason{NotSafeInUse, NotSafeIgnored, NotSafeNoHead, NotSafeBehind, NotSafeOtherDisk, NotSafeName, NotSafeHook, NotSafeNamesake, NotSafeIgnoreCase, NotSafeNoCommand}
+
 // LeftoversState says whether the leftovers list could be made.
 type LeftoversState string
 
@@ -463,6 +493,16 @@ type Snapshot struct {
 	// link whose host is not listed, or whose path does not start with that
 	// subfolder.
 	GitLabHosts []string `json:"gitlabHosts"`
+	// GitLabGenerations has one entry per GitLab site (as a Leftover's
+	// pullRequest.host gives it) whose answers the Leftovers list holds now:
+	// the generation of the glab login sitboard asked there. It changes, or
+	// the site leaves, once that login is not the one sitboard asks under (a
+	// logout, even one followed by the same login, a token refused, another
+	// account, a moved subfolder) or GitLab is off; one site's change leaves
+	// the others' alone. Values are opaque and differ between runs: the page
+	// compares them for equality only. A GitLab row of Leftovers shows only
+	// while the list's entry for its site equals the latest snapshot's.
+	GitLabGenerations map[string]string `json:"gitlabGenerations"`
 	// Issues is what the header shows of the list GET PathIssues gives now.
 	Issues IssuesSummary `json:"issues"`
 }
@@ -754,8 +794,8 @@ type CatchupReadRequest struct {
 // Leftovers lists merged work whose worktree, branch or session still exists,
 // for the repositories of the projects on the board. Only what positive
 // evidence shows to hold nothing more than a merged pull request is listed; merged work
-// that still holds something is only counted, by reason. The list is for reading: sitboard removes nothing
-// and offers no way to.
+// that still holds something is only counted, by reason. The server removes nothing: a row offers a
+// line to copy (Leftover.RemoveCommand or GitLines) that the user runs in a terminal.
 type Leftovers struct {
 	State LeftoversState `json:"state"`
 	AsOf  time.Time      `json:"asOf,omitzero"` // when the list was made; absent before the first
@@ -765,6 +805,12 @@ type Leftovers struct {
 	// at, had more branches than one look checks (100), or GitHub may not
 	// have given every pull request of a branch.
 	Partial bool `json:"partial"`
+	// GitLabGenerations is Snapshot.GitLabGenerations when the list was
+	// read: each GitLab row holds under its site's login then only. While a
+	// row's site has no entry, or one that differs from the latest
+	// snapshot's, the page does not show it, and says the list may be
+	// incomplete.
+	GitLabGenerations map[string]string `json:"gitlabGenerations"`
 }
 
 // LeftoversSummary is the leftovers list in numbers, for the status bar.
@@ -884,6 +930,12 @@ type OpenIssue struct {
 	// forge last reported it, or absent when it was not asked (the page words
 	// it "pinned · not in the listed 30"; number and address only).
 	State OpenIssueState `json:"state,omitempty"`
+	// Legacy is set only on a RepoIssues.Pinned row: a pin sitboard 0.6.0
+	// saved, whose GitLab mount it cannot tell. It is a row of its own,
+	// number and link only (never asked, never a listed issue's details,
+	// even when Issues holds the same number); an unpin of it says so
+	// (IssuePinRequest.Legacy).
+	Legacy bool `json:"legacy,omitempty"`
 }
 
 // OpenIssueState is the state of a pinned issue the forge reported.
@@ -921,6 +973,25 @@ type Leftover struct {
 	// OwnSession: waiting, and every session in the worktree is a part of
 	// this row (not of another pull request's row).
 	OwnSession bool `json:"ownSession"`
+	// RemoveCommand is the line to copy that removes the row's worktree (when
+	// it has one) and local branch for good: this sitboard binary's
+	// `sitboard leftovers remove`, which checks everything again when it runs
+	// and deletes only the safe class (internal/leftover.Remove). Offered
+	// when the list found the row in that class: clean, no git-ignored
+	// entries, no session in it, the branch's tip the merged head itself;
+	// "" otherwise. sitboard never runs it.
+	RemoveCommand string `json:"removeCommand"`
+	// NotSafe says why a row with a local branch is not offered
+	// RemoveCommand; absent when it is, and for a row without a local branch.
+	NotSafe NotSafeReason `json:"notSafe,omitempty"`
+	// GitLines are plain git lines to copy, in order, for a row that has
+	// NotSafe: `git --git-dir <the clone's git folder> worktree remove
+	// <worktree>` (when it has a worktree; no --force), then `git --git-dir
+	// <the clone's git folder> branch -D <branch>`. git checks only what git
+	// checks. Empty otherwise, and when a path or name
+	// cannot be written safely. The branch on GitHub gets neither: the page
+	// links it.
+	GitLines []string `json:"gitLines"`
 }
 
 // LeftoverPart is one thing left over.
@@ -949,18 +1020,149 @@ type ProjectRequest struct {
 	ProjectID string `json:"projectId"`
 }
 
-// IssuePinRequest is the body of POST PathIssuePin: Forge, Host and Repo as
-// a RepoIssues of Issues names the repository, Number from 1 to 2^31-1, and
-// Pinned true to pin, false to unpin (it must be given: missing or null is
-// refused). Setting what is set already changes nothing. Any other field is
-// ignored.
+// IssuePinRequest is the body of POST PathIssuePin: Forge, Host, Repo and
+// Key as a RepoIssues of Issues names the repository, Number from 1 to
+// 2^31-1, and Pinned true to pin, false to unpin (it must be given: missing
+// or null is refused). Key must be given: when it is not the repository's
+// key now (on GitLab its mount changed, so the address is another project)
+// the server refuses the press with 409 "the issue list changed" and changes
+// nothing. Legacy names the pin a row with OpenIssue.Legacy shows, and only
+// that one; it goes only with Pinned false (a 0.6.0 pin can only be
+// unpinned; true with Pinned true is refused with 400). Without it the press
+// is about the issue's own pin, never a 0.6.0 one. Setting what is set
+// already changes nothing. Any other field is ignored.
 type IssuePinRequest struct {
 	Forge  Forge  `json:"forge"`
 	Host   string `json:"host"`
 	Repo   string `json:"repo"`
+	Key    string `json:"key"`
 	Number int    `json:"number"`
 	Pinned bool   `json:"pinned"`
+	Legacy bool   `json:"legacy"`
 }
+
+// StartTool is the agent a start's command runs.
+type StartTool string
+
+const (
+	StartClaude StartTool = "claude" // Claude Code
+	StartCodex  StartTool = "codex"  // Codex
+)
+
+// StartTools lists every tool a start can type, in the order the page offers
+// them.
+var StartTools = []StartTool{StartClaude, StartCodex}
+
+// StartMode is the permission mode a start asks the tool for. Default adds
+// no flag: the owner's own setting for the tool applies. Plan is Claude
+// Code's plan mode; Codex takes Default only. No mode that skips permission
+// prompts or the sandbox is offered or accepted.
+type StartMode string
+
+const (
+	StartDefault StartMode = "default"
+	StartPlan    StartMode = "plan"
+)
+
+// StartModes lists every start mode.
+var StartModes = []StartMode{StartDefault, StartPlan}
+
+// StartTerminal is where a start opens a new session that shows its command
+// and waits for the owner's Enter: a new agterm session, a new window of a
+// tmux server, or nowhere (copy: the page offers the command to copy).
+type StartTerminal string
+
+const (
+	StartAgterm StartTerminal = "agterm"
+	StartTmux   StartTerminal = "tmux"
+	StartCopy   StartTerminal = "copy"
+)
+
+// StartTerminals lists every start terminal, best first.
+var StartTerminals = []StartTerminal{StartAgterm, StartTmux, StartCopy}
+
+// IssueStartOptions is what a start can use now. The folders are the
+// projects whose IssuesKey is the repository's Key; the server resolves the
+// folder of the one the page names.
+type IssueStartOptions struct {
+	// Terminals that can open a session now, in StartTerminals order;
+	// StartCopy is always there, last.
+	Terminals []StartTerminal `json:"terminals"`
+	// Tools found on this machine (their data directory is there, so their
+	// source is not missing, or their executable is on the server's PATH),
+	// each with the modes it takes.
+	Tools []StartToolModes `json:"tools"`
+}
+
+// StartToolModes is one tool a start can run, with the modes it takes,
+// StartDefault first.
+type StartToolModes struct {
+	Tool  StartTool   `json:"tool"`
+	Modes []StartMode `json:"modes"`
+}
+
+// IssueStartRequest is the body of POST PathIssueStart: only ids and
+// choices. Forge, Host, Repo and Key name the repository as a RepoIssues of
+// Issues does; Key must be given, and when it is not the repository's key
+// now (on GitLab its mount changed, so the address is another project) the
+// server refuses the start with 409 "the issue list changed", as a pin.
+// Number is a listed issue of it with no agent seen, ProjectID a
+// project on the board that is a checkout of that repository. Worktree asks
+// the tool to work in a worktree of its own (it must be given): for Claude
+// Code the worktree issue-N (the one from an earlier start, if it exists);
+// Codex names its worktree itself. The server
+// builds the command from a fixed template; it never takes a path, a
+// command or prompt text. Any other field is ignored.
+type IssueStartRequest struct {
+	Forge     Forge         `json:"forge"`
+	Host      string        `json:"host"`
+	Repo      string        `json:"repo"`
+	Key       string        `json:"key"`
+	Number    int           `json:"number"`
+	ProjectID string        `json:"projectId"`
+	Tool      StartTool     `json:"tool"`
+	Mode      StartMode     `json:"mode"`
+	Worktree  bool          `json:"worktree"`
+	Terminal  StartTerminal `json:"terminal"`
+}
+
+// IssueStarted answers a start. Terminal is where a new session was opened
+// (agterm, tmux) or StartCopy. The new session runs sitboard's launcher: it
+// shows Command and runs it only when the owner presses Enter there (Ctrl-C
+// cancels); nothing is typed into any session. StartCopy: nothing was
+// opened, and the page offers Command to copy, to run in the project's
+// folder; a start asked for agterm or tmux answers StartCopy too when that
+// terminal made nothing (it was found not there, or refused), with Note
+// saying why when it is known.
+type IssueStarted struct {
+	Terminal StartTerminal `json:"terminal"`
+	// Command is the start command, every word single-quoted, the same in
+	// fish, zsh, bash and sh: the tool, its flags and the first prompt, a
+	// fixed sentence naming only the issue number and the repository.
+	Command string `json:"command"`
+	// Opened says what the start opened.
+	Opened StartOpened `json:"opened"`
+	// Note is a short line for the page to show as it is, or "": why a
+	// terminal made nothing, that the new session could not be shown in
+	// front, or that a session may be open.
+	Note string `json:"note"`
+}
+
+// StartOpened is what a start opened.
+type StartOpened string
+
+const (
+	// StartOpenedNone: nothing; Terminal is StartCopy.
+	StartOpenedNone StartOpened = "none"
+	// StartOpenedNew: a new session, waiting for the owner's Enter.
+	StartOpenedNew StartOpened = "new"
+	// StartOpenedMaybe: the terminal's answer could not be read, so a new
+	// session may be open, waiting for the owner's Enter.
+	StartOpenedMaybe StartOpened = "maybe"
+)
+
+// StartOpenings lists every StartOpened.
+var StartOpenings = []StartOpened{StartOpenedNone, StartOpenedNew, StartOpenedMaybe}
 
 // GroupingRequest is the body of POST PathGroupingSetting. ProjectID is a
 // grouping on the board or a folder in Snapshot.GroupingSettings; the server

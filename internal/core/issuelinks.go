@@ -217,7 +217,7 @@ func (b *Board) linkIssuesLocked(v *view, keys map[string]model.SessionKey, pare
 				n++
 			}
 		}
-		b.issueNoAgent[k.Key()] = n
+		b.issueNoAgent[b.servedKeyLocked(k)] = n
 	}
 	for _, p := range projects {
 		if n, ok := b.issueNoAgent[p.IssuesKey]; ok && p.OpenIssues.Known {

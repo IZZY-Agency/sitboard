@@ -93,43 +93,62 @@ func owner(fi fs.FileInfo) int {
 
 // lookBin finds the program name once, as an absolute path with symlinks
 // resolved: name itself when it has a slash, else the first file of that
-// name in a folder of path (a PATH list) that is absolute and trusted
-// (binDirOK), whose resolved file is in a trusted folder too and may be run
-// by this process. So nobody else can put a program of that name in the way.
-// "" when there is none. Folders above those are not checked: a machine
-// where another account owns a folder on the user's PATH, or above one, is
-// outside what sitboard defends against.
+// name in a folder of path (a PATH list) that is absolute and, with its links
+// resolved (an entry may be a link to a folder; the checks and the search
+// both use the resolved folder), a folder owned by uid or root that others cannot write (pathDirOK; its group
+// may, as Homebrew's bin folder does). The protection sits at the resolved
+// program file (trustedBin): a regular file of that same name that this
+// process may run, in a folder owned by uid or root that neither group nor
+// others can write. So nobody else can put a program of that name in the
+// way, and a link in a group-writable folder can at most lead to a file only
+// uid or root could have put there. "" when there is none. Folders above the
+// program's folder are not checked (Homebrew's Cellar is group-writable): a
+// machine where another account owns a folder on the user's PATH, or above
+// the program's folder, is outside what sitboard defends against.
+//
+// Stated limits: an account that can write a group-writable PATH folder can
+// choose which installed tmux runs, among the files of that name that only uid
+// or root could put in protected folders. Owner and mode are checked, macOS
+// access-control lists are not.
 func lookBin(name, path string, uid int) string {
 	if strings.Contains(name, "/") {
-		return trustedBin(name, uid)
+		abs, err := filepath.Abs(name) // the runner would search PATH for a bare name again
+		if err != nil {
+			return ""
+		}
+		return trustedBin(abs, uid, "")
 	}
 	for _, dir := range filepath.SplitList(path) {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		fi, err := os.Stat(dir)
-		if err != nil || !binDirOK(fi, uid) {
+		real, err := filepath.EvalSymlinks(dir) // a PATH entry may be a link to a folder
+		if err != nil || !filepath.IsAbs(real) {
 			continue
 		}
-		if p := trustedBin(filepath.Join(dir, name), uid); p != "" {
+		fi, err := os.Stat(real)
+		if err != nil || !pathDirOK(fi, uid) {
+			continue
+		}
+		if p := trustedBin(filepath.Join(real, name), uid, name); p != "" {
 			return p
 		}
 	}
 	return ""
 }
 
-// trustedBin returns p with its symlinks resolved when the folder holding the
-// resolved file is trusted (binDirOK) and this process may execute it; else
+// trustedBin returns p with its symlinks resolved when the resolved file has
+// the name looked up (name, when not ""), the folder holding it is trusted (binDirOK) and this process may execute it; else
 // "".
-func trustedBin(p string, uid int) string {
+func trustedBin(p string, uid int, name string) string {
 	real, err := filepath.EvalSymlinks(p)
-	if err != nil {
+	if err != nil || name != "" && filepath.Base(real) != name {
 		return ""
 	}
 	if fi, err := os.Stat(filepath.Dir(real)); err != nil || !binDirOK(fi, uid) {
 		return ""
 	}
-	if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() || unix.Access(real, unix.X_OK) != nil {
+	if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() || !fileOK(fi, uid) || unix.Access(real, unix.X_OK) != nil {
 		return ""
 	}
 	return real
@@ -140,4 +159,18 @@ func trustedBin(p string, uid int) string {
 func binDirOK(fi fs.FileInfo, uid int) bool {
 	o := owner(fi)
 	return fi.IsDir() && (o == uid || o == 0) && fi.Mode().Perm()&0o022 == 0
+}
+
+// pathDirOK: a folder on PATH owned by uid or root that others cannot write;
+// its group may.
+func pathDirOK(fi fs.FileInfo, uid int) bool {
+	o := owner(fi)
+	return fi.IsDir() && (o == uid || o == 0) && fi.Mode().Perm()&0o002 == 0
+}
+
+// fileOK: a program file owned by uid or root that neither group nor others
+// can write: its folder being protected does not protect its contents.
+func fileOK(fi fs.FileInfo, uid int) bool {
+	o := owner(fi)
+	return (o == uid || o == 0) && fi.Mode().Perm()&0o022 == 0
 }

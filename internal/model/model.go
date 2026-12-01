@@ -403,9 +403,13 @@ func (Batch) isFact()            {}
 
 // Repo is what git says about a folder.
 type Repo struct {
-	Root     string        // the repo (or worktree) root; the folder itself when it is not in a repo
-	MainRoot string        // the main repo root a worktree belongs to; == Root for a main checkout or no repo
-	Branch   Known[string] // OK=false on a detached HEAD or outside a repo
+	Root     string // the repo (or worktree) root; the folder itself when it is not in a repo
+	MainRoot string // the main repo root a worktree belongs to; == Root for a main checkout or no repo
+	// Linked: Root is a linked worktree, git's own folder for it is not the
+	// common one. A worktree of a bare repository is one, though its
+	// MainRoot is its Root.
+	Linked bool
+	Branch Known[string] // OK=false on a detached HEAD or outside a repo
 	// Remote is the repository on a forge that origin's one fetch address
 	// names; zero when none, several, or on no forge sitboard knows.
 	Remote ForgeRepo
@@ -413,8 +417,15 @@ type Repo struct {
 	// address, whose path has no GitLab subfolder in front (the core adds
 	// the host's) and whose port, if any, was git's, not the web one.
 	RemoteBare bool
+	// RemotePlain: Remote is on GitLab and came from a plain http address,
+	// or an ssh or git one on a port other than its protocol's own. Its
+	// project may be another instance's than the one GitLab answers for over
+	// https: Leftovers never asks about it (not checked).
+	RemotePlain bool
 	// OriginUnclear: origin has more than one fetch address, one of them on
-	// GitHub. Remote is zero: which GitHub repository it is cannot be told.
+	// GitHub or GitLab (Remote is zero: which repository it is cannot be
+	// told), or its one address names a GitLab project past GitLab's limits
+	// (Remote is zero). Leftovers says the clone was not checked.
 	OriginUnclear bool
 	// Remotes are the remotes besides origin, one entry each, in name order,
 	// for telling which repository a command run in this folder is about
@@ -502,13 +513,29 @@ type RepoInventory struct {
 	Stashes         []Stash
 	// CommonDir is the repo's shared git folder, absolute.
 	CommonDir string
-	// Origin is origin's one fetch address as a GitHub repository; zero
-	// otherwise (none, several, or elsewhere). Leftovers is GitHub only.
-	Origin ForgeRepo
-	// OriginUnclear: origin has more than one address, one of them on
-	// GitHub (as model.Repo.OriginUnclear). Read before the stashes: it holds
-	// beside a later error too, as Origin does.
+	// RefHook: git may run a reference-transaction hook when a branch is
+	// deleted (an executable file in the hooks folder git resolves, or a hook
+	// set in the config for that event), or that could not be told.
+	RefHook bool
+	// IgnoreCase: the repository's core.ignoreCase is true, or could not be
+	// read.
+	IgnoreCase bool
+	// Origin is origin's one fetch address as Repo.Remote names it (a GitHub
+	// repository, or a GitLab project); zero otherwise (none, several, or
+	// elsewhere). OriginBare and OriginPlain are Repo.RemoteBare and
+	// Repo.RemotePlain for it: under a GitLab subfolder the same path names
+	// another project over ssh than over https, and a plain http address may
+	// be another instance's, so each must match what the board resolved
+	// before GitLab is asked about the clone.
+	Origin                  ForgeRepo
+	OriginBare, OriginPlain bool
+	// OriginUnclear: as model.Repo.OriginUnclear. Read before the stashes:
+	// it holds beside a later error too, as Origin does.
 	OriginUnclear bool
+	// OriginRead: origin was read (Origin and the flags beside it hold). It
+	// matters only beside an error: one before origin was read leaves
+	// Origin zero, whatever origin names now.
+	OriginRead bool
 }
 
 // TreeStatus is what git says about one worktree: where it found it, what
@@ -535,6 +562,11 @@ type PREvidence struct {
 	// request into the repository (a stacked one): the branch on GitHub is
 	// still in use.
 	Bases map[string]bool
+	// RemoteWithheld: no branch on the forge is known to be free (a GitLab
+	// fork, whose open merge requests into the project it was forked from
+	// GitLab does not list with its own): none is listed, and the list is
+	// partial.
+	RemoteWithheld bool
 }
 
 // PRState is the state of a pull request.
@@ -621,7 +653,17 @@ var (
 // "%N" and an absolute, clean socket path of plain characters (no space,
 // comma or control character). The tty is not looked at.
 func (p TmuxPane) ValidPlace() bool {
-	return tmuxPaneRe.MatchString(p.Pane) && tmuxSocketRe.MatchString(p.Socket) && path.Clean(p.Socket) == p.Socket
+	return ValidTmuxPaneID(p.Pane) && ValidTmuxSocket(p.Socket)
+}
+
+// ValidTmuxPaneID says whether id has the shape of a tmux pane id, "%N".
+func ValidTmuxPaneID(id string) bool { return tmuxPaneRe.MatchString(id) }
+
+// ValidTmuxSocket says whether s has the shape of a tmux socket: an
+// absolute, clean path of plain characters (no space, comma or control
+// character).
+func ValidTmuxSocket(s string) bool {
+	return tmuxSocketRe.MatchString(s) && path.Clean(s) == s
 }
 
 // Valid says whether p has the shape of a tmux pane on a tmux socket showing

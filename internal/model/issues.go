@@ -49,6 +49,12 @@ const (
 	PinOpen   PinState = "open"
 	PinClosed PinState = "closed"
 	PinGone   PinState = "gone" // no such issue in the repository, or not visible to the login
+	// PinUnseen: left out of an answer that could have listed it (GitLab's
+	// pins connection, #182): not found, or not visible to this login (a
+	// confidential issue), which the answer does not tell apart. It says
+	// nothing durable: the pin stays, and its row has its number and link
+	// only.
+	PinUnseen PinState = "unseen"
 )
 
 // PinnedIssue is one pinned issue as its forge answered it. With State
@@ -67,6 +73,17 @@ type OpenIssue struct {
 	MilestoneDue time.Time // zero when the milestone has no due date, or none
 	Labels       []string  // at most MaxIssueLabels
 	UpdatedAt    time.Time
+}
+
+// PinsAsk is one repository's pinned numbers an issue lister may ask, with
+// the mount of its GitLab host the board chose them under (r1 F4; "" at the
+// root, and for GitHub, which ignores it). The site is the repository's
+// Host. GitLab's lister asks them only in a call whose route has that site
+// and mount: a number chosen under one mount never goes to the project of
+// the same address under another.
+type PinsAsk struct {
+	Numbers []int
+	Mount   string
 }
 
 // PinsToAsk is the pinned numbers of one repository an issue lister asks:

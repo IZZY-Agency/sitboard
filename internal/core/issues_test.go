@@ -28,7 +28,7 @@ type fakeIssues struct {
 	hostErr map[string]error
 }
 
-func (f *fakeIssues) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (f *fakeIssues) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, slices.Clone(repos))

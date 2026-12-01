@@ -47,6 +47,29 @@ type fakeBoard struct {
 	pins      map[string]bool            // "forge|host|repo#number" -> pinned, as SetIssuePin left it
 	pinCalls  int                        // SetIssuePin calls that reached a known repository
 	pinErr    error                      // what SetIssuePin returns for a known repository
+
+	startOK     bool           // StartFolder resolves
+	startFolder string         // the folder it resolves to
+	startErr    error          // what it returns otherwise
+	startCalls  []startCall    // what it was asked
+	startAgain  *startAnswer   // when set, what the second and later calls answer
+	onStart     func(call int) // when set, called at each StartFolder call (1, 2, ...), the board locked
+	startTmux   string         // what StartTmux returns
+	checkoutErr error          // what StartCheckout returns
+	checkouts   []string       // the folders StartCheckout was asked about
+}
+
+// startAnswer is what StartFolder answers: a folder, or an error.
+type startAnswer struct {
+	folder string
+	err    error
+}
+
+type startCall struct {
+	repo    model.ForgeRepo
+	key     string
+	number  int
+	project string
 }
 
 var _ app.Board = (*fakeBoard)(nil)
@@ -150,11 +173,14 @@ func (f *fakeBoard) ForgetGrouping(id string) error {
 	return nil
 }
 
-func (f *fakeBoard) SetIssuePin(repo model.ForgeRepo, number int, pinned bool) error {
+func (f *fakeBoard) SetIssuePin(repo model.ForgeRepo, number int, pinned bool, listKey string, legacy bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !slices.Contains(f.pinRepos, repo) {
 		return app.ErrUnknownRepo
+	}
+	if listKey != repo.Path { // the key a GitHub repository's list is served with
+		return app.ErrStaleIssues
 	}
 	f.pinCalls++
 	if f.pinErr != nil {
@@ -164,6 +190,9 @@ func (f *fakeBoard) SetIssuePin(repo model.ForgeRepo, number int, pinned bool) e
 		f.pins = map[string]bool{}
 	}
 	key := string(repo.Forge) + "|" + repo.Host + "|" + repo.Path + "#" + strconv.Itoa(number)
+	if legacy {
+		key += "@0.6.0" // the 0.6.0 pin of number, a pin of its own
+	}
 	if pinned {
 		f.pins[key] = true
 	} else {
@@ -188,6 +217,41 @@ func (f *fakeBoard) SetGrouping(id string, mode contract.GroupingMode) error {
 	}
 	f.set = append(f.set, contract.GroupingRequest{ProjectID: id, Mode: mode})
 	return nil
+}
+
+// StartCheckout answers checkoutErr and records the folder.
+func (f *fakeBoard) StartCheckout(_ context.Context, _ model.ForgeRepo, folder string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkouts = append(f.checkouts, folder)
+	return f.checkoutErr
+}
+
+// StartFolder answers startFolder for a start the test allowed (startOK),
+// else startErr, or ErrUnknownIssue when that is nil; it records each call.
+func (f *fakeBoard) StartFolder(repo model.ForgeRepo, key string, number int, projectID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startCalls = append(f.startCalls, startCall{repo, key, number, projectID})
+	if f.onStart != nil {
+		f.onStart(len(f.startCalls))
+	}
+	if f.startAgain != nil && len(f.startCalls) > 1 {
+		return f.startAgain.folder, f.startAgain.err
+	}
+	if f.startOK {
+		return f.startFolder, nil
+	}
+	if f.startErr != nil {
+		return "", f.startErr
+	}
+	return "", app.ErrUnknownIssue
+}
+
+func (f *fakeBoard) StartTmux() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.startTmux
 }
 
 func (f *fakeBoard) JumpTarget(id string) (model.FocusTarget, bool) {

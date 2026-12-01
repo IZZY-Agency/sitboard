@@ -128,7 +128,9 @@ func (a *Adapter) Jump(ctx context.Context, target model.FocusTarget) error {
 	if err != nil {
 		return err
 	}
-	a.raise(ctx, c.pid)
+	if err := a.raise(ctx, c.pid); err != nil {
+		log.Printf("tmux: jump: %v", err)
+	}
 	if where.sessions[c.session] {
 		// A client already shows a session holding the pane: change only
 		// its view, inside its own session (with grouped sessions, a bare
@@ -183,18 +185,21 @@ func (a *Adapter) check(pane model.TmuxPane) (model.TmuxPane, error) {
 }
 
 // raise focuses the agterm session the tmux client runs in, when it runs in
-// one. A failure is logged and does not stop the jump: the pane still moves.
-func (a *Adapter) raise(ctx context.Context, pid int) {
+// one: that session was there before, and showing tmux selects it. It says
+// why it could not; that stops nothing: a jump logs it and the pane still
+// moves, a start's new window is still selected and the answer has a note.
+func (a *Adapter) raise(ctx context.Context, pid int) error {
 	if a.opts.AgtermOf == nil || a.opts.Raise == nil {
-		return
+		return nil
 	}
 	id := a.opts.AgtermOf(pid)
 	if id == "" {
-		return
+		return nil
 	}
 	if err := a.opts.Raise.Jump(ctx, model.FocusTarget{Kind: model.FocusAgterm, ID: id}); err != nil {
-		log.Printf("tmux: jump: could not raise the agterm session showing the client: %v", err)
+		return fmt.Errorf("could not raise the agterm session showing the client: %w", err)
 	}
+	return nil
 }
 
 // place is where a pane is: its window, and every session holding that

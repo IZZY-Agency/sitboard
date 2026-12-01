@@ -2,8 +2,10 @@ package gitlab
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -51,9 +53,12 @@ type fakeGlab struct {
 	bins    []string // the program of each call
 	calls   [][]string
 	graphql func(args []string) ([]byte, error)
-	rest    func(path string) ([]byte, error)
-	auth    map[string]error  // host → `auth status` answer; missing means not logged in
-	sub     map[string]string // host → `config get subfolder` answer
+	// bind answers Evidence's query for the project's own address; nil
+	// answers it as GitLab at the call's endpoint does.
+	bind func(args []string) ([]byte, error)
+	rest func(path string) ([]byte, error)
+	auth map[string]error  // host → `auth status` answer; missing means not logged in
+	sub  map[string]string // host → `config get subfolder` answer
 	// authGate, when set, runs in every `auth status` before it answers.
 	authGate func(host string)
 	inAuth   int // `auth status` calls running now
@@ -65,6 +70,84 @@ type fakeGlab struct {
 	// inStart, when set, runs inside every admitted call's start, with the
 	// gate's hold taken: a test stalls a start there.
 	inStart func(args []string)
+	// route is host → glab's api_host and api_protocol ("" and "https"
+	// when missing, as glab answers for a host without them); configFails
+	// makes the reads of those keys fail.
+	route       map[string][2]string
+	configFails map[string]bool
+	envs        []envCall // every call with the environment it was given (runEnv)
+	raw         []rawCall // every admitted call as glab got it: f.calls has its body written out (bodyView)
+}
+
+// rawCall is one call's arguments as given, and its standard input (nil
+// for none).
+type rawCall struct {
+	argv []string
+	in   []byte
+}
+
+// envCall is one call and what it added to glab's environment. args is
+// what glab is asked (bodyView), argv its arguments as given, in its
+// standard input (runner.WithStdin), nil for none.
+type envCall struct {
+	args, env, argv []string
+	in              []byte
+}
+
+// runEnv is run with env added to glab's environment, as Provider.execEnv
+// gives it: recorded, then run.
+func (f *fakeGlab) runEnv(ctx context.Context, env []string, bin string, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	f.envs = append(f.envs, envCall{args: bodyView(ctx, args), env: slices.Clone(env), argv: slices.Clone(args), in: runner.Stdin(ctx)})
+	f.mu.Unlock()
+	return f.run(ctx, bin, args...)
+}
+
+// bodyView is args with a GraphQL body glab reads from standard input
+// (--input -) written out as the fields it holds, "-f query=…" then each
+// variable's "-f name=value" in name order, so tests read a call the same
+// way however its body went.
+func bodyView(ctx context.Context, args []string) []string {
+	out := slices.Clone(args)
+	in := runner.Stdin(ctx)
+	if in == nil || !slices.Contains(args, "--input") {
+		return out
+	}
+	var body struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.Unmarshal(in, &body); err != nil {
+		return append(out, "-f", "body="+string(in))
+	}
+	out = append(out, "-f", "query="+body.Query)
+	for _, k := range slices.Sorted(maps.Keys(body.Variables)) {
+		out = append(out, "-f", k+"="+body.Variables[k])
+	}
+	return out
+}
+
+// setRoute sets glab's api_host and api_protocol for host.
+func (f *fakeGlab) setRoute(host, apiHost, proto string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.route == nil {
+		f.route = map[string][2]string{}
+	}
+	f.route[host] = [2]string{apiHost, proto}
+}
+
+// countConfig is the number of `config get` calls for key.
+func (f *fakeGlab) countConfig(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c[0] == "config" && c[len(c)-1] == key {
+			n++
+		}
+	}
+	return n
 }
 
 // run is a glab call: like a real one it starts through the caller's gate
@@ -79,12 +162,14 @@ func (f *fakeGlab) run(ctx context.Context, bin string, args ...string) ([]byte,
 		}
 		f.mu.Lock()
 		f.bins = append(f.bins, bin)
-		f.calls = append(f.calls, slices.Clone(args))
+		f.calls = append(f.calls, bodyView(ctx, args)) // what glab is asked, however the body went
+		f.raw = append(f.raw, rawCall{argv: slices.Clone(args), in: runner.Stdin(ctx)})
 		f.mu.Unlock()
 		return nil
 	}); err != nil {
 		return nil, err
 	}
+	args = bodyView(ctx, args)
 	switch {
 	case args[0] == "version":
 		return fixtureBytes["version.txt"], nil
@@ -107,8 +192,39 @@ func (f *fakeGlab) run(ctx context.Context, bin string, args ...string) ([]byte,
 		}
 		return nil, &runner.ExitError{Code: 1, Stderr: []byte(noLoginOutput(host))}
 	case args[0] == "config":
-		return []byte(f.sub[args[len(args)-2]] + "\n"), nil
-	case len(args) > 1 && args[1] == "graphql":
+		host, key := args[len(args)-2], args[len(args)-1]
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch key {
+		case "api_host", "api_protocol":
+			if f.configFails[key] {
+				return nil, &runner.ExitError{Code: 1}
+			}
+			r, ok := f.route[host]
+			if !ok {
+				r = [2]string{"", "https"}
+			}
+			if key == "api_host" {
+				return []byte(r[0] + "\n"), nil
+			}
+			return []byte(r[1] + "\n"), nil
+		}
+		return []byte(f.sub[host] + "\n"), nil
+	case isGQL(args) && isBind(args):
+		if f.bind != nil {
+			return f.bind(args)
+		}
+		base := strings.TrimSuffix(args[1], "/api/graphql")
+		return projectURLAnswer(base + "/" + argsOf(args)["path"]), nil
+	case isGQL(args) && args[1] != "graphql":
+		// A call to a set endpoint: GitLab there says who and where it is
+		// when the test's answer leaves that out (atEndpoint).
+		out, err := f.graphql(args)
+		if err != nil {
+			return out, err
+		}
+		return atEndpoint(out, strings.TrimSuffix(args[1], "/api/graphql"), argsOf(args)["path"]), nil
+	case isGQL(args):
 		return f.graphql(args)
 	default:
 		return f.rest(args[len(args)-1])
@@ -121,8 +237,11 @@ func (f *fakeGlab) count(kind string) int {
 	n := 0
 	for _, c := range f.calls {
 		switch {
-		case kind == "graphql" && len(c) > 1 && c[0] == "api" && c[1] == "graphql",
-			kind == "rest" && len(c) > 1 && c[0] == "api" && c[1] != "graphql",
+		// graphql: every GraphQL call but Evidence's for the project's own
+		// address, which bind counts.
+		case kind == "graphql" && isGQL(c) && !isBind(c),
+			kind == "bind" && isGQL(c) && isBind(c),
+			kind == "rest" && len(c) > 1 && c[0] == "api" && !isGQL(c),
 			kind == "auth" && c[0] == "auth":
 			n++
 		}
@@ -156,12 +275,24 @@ func newAdapter(t *testing.T, opts Options) (*Provider, *fakeGlab, *clock) {
 		rest:    func(string) ([]byte, error) { return fixture(t, "closes-issues.json"), nil },
 	}
 	c := newClock()
-	p.run, p.now = f.run, c.now
+	p.run, p.runEnv, p.now = f.run, f.runEnv, c.now
 	p.found = func(string) string { return "/usr/local/bin/glab" }
 	if !opts.Off {
-		p.hosts[selfHosted] = hostAnswer{at: c.now(), known: true}
+		p.hosts[selfHosted] = hostAnswer{at: c.now(), known: true, api: selfHosted}
 	}
 	return p, f, c
+}
+
+// apiAt makes site glab's own address for selfHosted's API, as api_host in
+// its config would, in the answer kept and in glab's config alike: Evidence
+// asks a clone there only, after reading the route again (sameRoute).
+func apiAt(p *Provider, f *fakeGlab, site string) {
+	f.setRoute(selfHosted, site, "https")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.hosts[selfHosted]
+	h.api = site
+	p.hosts[selfHosted] = h
 }
 
 // unchecked forgets what the provider knows about host's login, as before
@@ -278,7 +409,7 @@ func TestRealProcessGetsBuiltEnvInNeutralFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _, _ := newAdapter(t, Options{Bin: script})
-	p.run = nil // a real process
+	p.run, p.runEnv = nil, nil // a real process
 	p.found = func(b string) string { return findGlab(b, nil) }
 	out, err := p.exec(context.Background(), "version")
 	if err != nil {
@@ -290,6 +421,16 @@ func TestRealProcessGetsBuiltEnvInNeutralFolder(t *testing.T) {
 	}
 	if got := string(out); got != "unset|unset|false|"+glabDir+"|"+glabPath+"|"+acct.home || acct.home == "/elsewhere" {
 		t.Fatalf("glab saw %q, want no token, no host, telemetry off, in %s", got, glabDir)
+	}
+	// A call pinned to a route (execEnv) sees that route as well, and the
+	// rest as before.
+	route := glabRoute{apiHost: "elsewhere.example.com", proto: "https"}.env("")
+	if err := os.WriteFile(script, []byte(strings.Replace(body, `"${GITLAB_TOKEN-unset}"`, `"$GITLAB_API_HOST $GLAB_API_PROTOCOL $GITLAB_SUBFOLDER"`, 1)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err = p.execEnv(context.Background(), route, "version")
+	if got := string(out); err != nil || got != "elsewhere.example.com https /|unset|false|"+glabDir+"|"+glabPath+"|"+acct.home {
+		t.Fatalf("a pinned call: glab saw %q, %v", got, err)
 	}
 }
 
@@ -328,7 +469,7 @@ func TestAccountFromUserListOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, f, _ := newAdapter(t, Options{})
-	p.run = nil // real processes
+	p.run, p.runEnv = nil, nil // real processes
 	p.found = func(string) string { return script }
 	p.goos, p.userList = "linux", passwd
 	if _, err := p.exec(context.Background(), "version"); !errors.Is(err, errNoAccount) {
@@ -594,6 +735,79 @@ func TestLookupSendsValuesOnlyAsRawStrings(t *testing.T) {
 	}
 }
 
+// PlainRemote: a project ParseRemote names over plain http, and nothing
+// else.
+func TestPlainRemote(t *testing.T) {
+	scp := "git" + "@"
+	for raw, want := range map[string]bool{
+		"http://gitlab.example.com/example-group/app.git":               true,
+		"http://gitlab.example.com:8080/example-group/app.git":          true,
+		"https://gitlab.example.com/example-group/app.git":              false,
+		"https://gitlab.example.com:443/example-group/app.git":          false,
+		scp + "gitlab.example.com:example-group/app.git":                false,
+		"git://gitlab.example.com/example-group/app.git":                false,
+		"http://gitlab.example.com/app.git":                             false, // one segment: no project
+		"http://gitlab.example.com/" + strings.Repeat("g/", 22) + "app": false,
+	} {
+		if got := PlainRemote(raw); got != want {
+			t.Errorf("%q: %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// PortedRemote: a project ParseRemote names over ssh or git on a port other
+// than its protocol's own (22, 9418), and nothing else: an scp-like address
+// has no port (#188 review 1: 2).
+func TestPortedRemote(t *testing.T) {
+	scp := "git" + "@"
+	for raw, want := range map[string]bool{
+		"ssh://" + scp + "gitlab.example.com:2222/example-group/app.git": true,
+		"git://gitlab.example.com:9419/example-group/app.git":            true,
+		"ssh://gitlab.example.com:9418/example-group/app.git":            true,
+		"git://gitlab.example.com:22/example-group/app.git":              true,
+		"ssh://" + scp + "gitlab.example.com:22/example-group/app.git":   false,
+		"ssh://" + scp + "gitlab.example.com/example-group/app.git":      false,
+		"git://gitlab.example.com:9418/example-group/app.git":            false,
+		"git://gitlab.example.com/example-group/app.git":                 false,
+		scp + "gitlab.example.com:example-group/app.git":                 false,
+		"https://gitlab.example.com:8443/example-group/app.git":          false,
+		"http://gitlab.example.com:8080/example-group/app.git":           false,
+		"ssh://gitlab.example.com:2222/app.git":                          false, // one segment: no project
+	} {
+		if got := PortedRemote(raw); got != want {
+			t.Errorf("%q: %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// OverDeepRemote: a project named by a path past GitLab's limits whose
+// segments are each valid; never one ParseRemote takes, and never an
+// address that names no project at all.
+func TestOverDeepRemote(t *testing.T) {
+	scp := "git" + "@"
+	deep := strings.Repeat("g/", 22) + "app"
+	for raw, want := range map[string]string{
+		"https://gitlab.example.com/" + deep + ".git":                     "gitlab.example.com",
+		"https://gitlab.example.com:443/" + deep + ".git":                 "gitlab.example.com",
+		"http://gitlab.example.com:8080/" + deep:                          "gitlab.example.com:8080",
+		"ssh://" + scp + "gitlab.example.com/" + deep:                     "gitlab.example.com",
+		scp + "gitlab.example.com:" + deep + ".git":                       "gitlab.example.com",
+		"https://gitlab.example.com/g/" + strings.Repeat("a", 1030):       "",
+		"http://gitlab.example.com/example-group/app.git":                 "",
+		"https://gitlab.example.com/example-group/app.git":                "",
+		scp + "gitlab.example.com:example-group/app.git":                  "",
+		"https://gitlab.example.com/app.git":                              "", // one segment: no project
+		"https://gitlab.example.com/" + strings.Repeat("../", 23) + "app": "",
+		"ftp://gitlab.example.com/" + deep:                                "",
+		"/srv/git/app.git":                                                "",
+	} {
+		host, got := OverDeepRemote(raw)
+		if got != (want != "") || got && host != want {
+			t.Errorf("%q: %q %v, want %q", raw, host, got, want)
+		}
+	}
+}
+
 func TestParseRemote(t *testing.T) {
 	scp := "git" + "@" // kept apart so the private scan does not read an address
 	cases := []struct {
@@ -609,13 +823,10 @@ func TestParseRemote(t *testing.T) {
 		{"https://example.com:8443/example-org/example-repo", "example.com:8443", "example-org/example-repo", false}, // web port kept
 		{"http://example.com:8080/example-org/example-repo.git", "example.com:8080", "example-org/example-repo", false},
 		{"https://example.com/gitlab/example-org/example-repo.git", "example.com", "gitlab/example-org/example-repo", false}, // a subfolder stays in the path
-		{"https://example.com:443/example-org/example-repo.git", "example.com", "example-org/example-repo", false},           // https's own port, written out
-		{"https://example.com:443/gitlab/example-org/example-repo", "example.com", "gitlab/example-org/example-repo", false},
-		{"http://example.com:443/example-org/example-repo", "", "", false},    // plain http on 443 is no https address GitLab writes
-		{"https://example.com:08443/example-org/example-repo", "", "", false}, // leading zero
-		{"https://example.com:70000/example-org/example-repo", "", "", false}, // past 65535
-		{"https://example.com:/example-org/example-repo", "", "", false},      // empty port
-		{"https://example.com/example-repo", "", "", false},                   // one segment
+		{"https://example.com:08443/example-org/example-repo", "", "", false},                                                // leading zero
+		{"https://example.com:70000/example-org/example-repo", "", "", false},                                                // past 65535
+		{"https://example.com:/example-org/example-repo", "", "", false},                                                     // empty port
+		{"https://example.com/example-repo", "", "", false},                                                                  // one segment
 		{"https://example.com/example-org/../example-repo", "", "", false},
 		{"https://example.com/example-org/a..b", "", "", false},
 		{"file://example.com/example-org/example-repo", "", "", false},                       // ..
@@ -1708,16 +1919,16 @@ func (f *fakeGlab) graphqlArgs() (hosts, paths []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, c := range f.calls {
-		if len(c) < 2 || c[0] != "api" || c[1] != "graphql" {
+		if !isGQL(c) {
 			continue
 		}
 		for i, a := range c {
 			if a == "--hostname" && i+1 < len(c) {
 				hosts = append(hosts, c[i+1])
 			}
-			if v, ok := strings.CutPrefix(a, "path="); ok {
-				paths = append(paths, v)
-			}
+		}
+		if v, ok := argsOf(c)["path"]; ok {
+			paths = append(paths, v)
 		}
 	}
 	return hosts, paths

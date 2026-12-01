@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IZZY-Agency/sitboard/internal/adapters/agterm"
 	"github.com/IZZY-Agency/sitboard/internal/adapters/claude"
 	"github.com/IZZY-Agency/sitboard/internal/adapters/github"
 	"github.com/IZZY-Agency/sitboard/internal/adapters/gitlab"
@@ -256,6 +257,23 @@ func TestNoGithubFlagTurnsProviderOff(t *testing.T) {
 	src := realSources(cfg, t.TempDir())
 	if st := src.prs.Probe(context.Background()); st.State != source.StateOff {
 		t.Fatalf("github state %q, want off", st.State)
+	}
+}
+
+// L13: a start looks at the tools' data folders as their watchers have them:
+// Claude Code's under the home folder, Codex's at CODEX_HOME when set.
+func TestRealSourcesGiveTheToolDataFolders(t *testing.T) {
+	cfg, err := parseArgs([]string{"--no-github"}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	for codexHome, want := range map[string]string{"": filepath.Join(home, ".codex"), "/opt/codex-data": "/opt/codex-data"} {
+		t.Setenv("CODEX_HOME", codexHome)
+		dirs := realSources(cfg, home).toolDirs
+		if dirs[contract.StartClaude] != filepath.Join(home, ".claude") || dirs[contract.StartCodex] != want {
+			t.Fatalf("CODEX_HOME %q: tool folders %q", codexHome, dirs)
+		}
 	}
 }
 
@@ -506,5 +524,24 @@ func TestHTTPServerTimeouts(t *testing.T) {
 	}
 	if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
 		t.Fatalf("read %v / write %v would cut the event stream", srv.ReadTimeout, srv.WriteTimeout)
+	}
+}
+
+// A start opens with the same agterm and tmux adapters the jump uses.
+func TestRealSourcesWireTheStartOpeners(t *testing.T) {
+	cfg, err := parseArgs([]string{"--no-github"}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := realSources(cfg, t.TempDir())
+	jumpers := src.jumper.(source.Jumpers)
+	if len(src.openers) != 2 {
+		t.Fatalf("openers %v", src.openers)
+	}
+	if ag, ok := src.openers[contract.StartAgterm].(*agterm.Adapter); !ok || source.Jumper(ag) != jumpers[model.FocusAgterm] {
+		t.Errorf("agterm opener %v, want the agterm jumper", src.openers[contract.StartAgterm])
+	}
+	if tm, ok := src.openers[contract.StartTmux].(*tmux.Adapter); !ok || source.Jumper(tm) != jumpers[model.FocusTmux] {
+		t.Errorf("tmux opener %v, want the tmux jumper", src.openers[contract.StartTmux])
 	}
 }

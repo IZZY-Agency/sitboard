@@ -31,15 +31,32 @@ const (
 // leftoverRepo is one repo to look at, as the board knows it.
 type leftoverRepo struct {
 	root, projectID string
-	remote          model.ForgeRepo // on GitHub; zero when unclear
-	// unclear: a GitHub repo whose origin has more than one address: never
-	// looked at, and the list says it is incomplete.
+	// origin is the repo's remote as git names it; remote the same as its
+	// forge's addresses carry it (a GitLab subfolder in front), which the
+	// evidence is asked about. Zero when unclear.
+	origin, remote model.ForgeRepo
+	bare           bool              // origin is an ssh, git or scp-like address (model.Repo.RemoteBare)
+	ev             source.PREvidence // its forge's evidence; nil when unclear
+	// unclear: a repo whose origin has more than one address, one of them
+	// on GitHub or GitLab, or a GitLab clone on a host with no yes from
+	// glab (not asked yet, the check failed, or no login) while GitLab is
+	// on: never looked at, no forge is asked about it, its checkouts are
+	// read, and the list says it is incomplete.
 	unclear bool
-	// checkoutsOnly: a repo on the board not on GitHub (another forge, or
-	// no origin). Nothing from it is offered and no forge is asked about it;
-	// its checkouts are read all the same (local git only), so a worktree of
-	// another repo that holds one is held back.
+	// checkoutsOnly: a repo on no forge that gives evidence (no forge
+	// sitboard knows, or one the user switched off). Nothing from it is
+	// offered, and no forge is asked about it; its checkouts are read all
+	// the same, so a worktree of another repo that holds one is held back.
 	checkoutsOnly bool
+	// waitHost: unclear, as a GitLab clone on a host glab has not answered
+	// about yet while lookups need it (a check is due or under way): the
+	// look waits.
+	waitHost bool
+	// off: the forges the user switched off when the look started. A fresh
+	// origin on one of them is another forge's to Leftovers; one on any
+	// other forge sitboard knows was not checked. Shared by every repo of a
+	// look.
+	off map[model.Forge]bool
 }
 
 // leftoverSession is an open session that has nothing left to do: in Idle
@@ -54,9 +71,73 @@ type leftoverSession struct {
 	pid                  int               // its process; 0 when unknown
 }
 
-// leftoversStateLocked says whether a look can be made at all.
+// githubEvidenceLocked is GitHub's evidence, nil while GitHub is off or its
+// provider gives none. Callers hold b.mu.
+func (b *Board) githubEvidenceLocked() source.PREvidence {
+	ev, ok := b.opts.PRs.(source.PREvidence)
+	if !ok || b.githubOffLocked() {
+		return nil
+	}
+	return ev
+}
+
+// gitlabEvidenceLocked is GitLab's evidence, nil while GitLab is off or its
+// provider gives none. Callers hold b.mu.
+func (b *Board) gitlabEvidenceLocked() source.PREvidence {
+	ev, ok := b.opts.GitLab.(source.PREvidence)
+	if !ok || b.gitlabOffLocked() {
+		return nil
+	}
+	return ev
+}
+
+// githubSwitchedOffLocked: GitHub is off by the user's choice (no GitHub
+// provider, or its source off), not merely unusable: gh missing is not
+// that. Leftovers takes a GitHub clone for another forge's then, never for
+// one not checked. Callers hold b.mu.
+func (b *Board) githubSwitchedOffLocked() bool {
+	if b.opts.PRs == nil {
+		return true
+	}
+	for _, s := range b.sources {
+		if s.Kind == contract.SourceGitHub && s.State == contract.SourceOff {
+			return true
+		}
+	}
+	return false
+}
+
+// gitlabSwitchedOffLocked: GitLab is off by the user's choice (no GitLab
+// source, or --no-gitlab), not merely unusable: glab missing is not that
+// (#160 review 3: 18). Callers hold b.mu.
+func (b *Board) gitlabSwitchedOffLocked() bool {
+	return b.opts.GitLab == nil || b.glBase.Kind == contract.SourceGitLab && b.glBase.State == contract.SourceOff
+}
+
+// evidenceForLocked is the evidence for r's forge: GitHub's for a GitHub
+// repo, GitLab's for one on a host lookups may go to (providerFor); nil for
+// any other. Callers hold b.mu.
+func (b *Board) evidenceForLocked(r model.ForgeRepo) source.PREvidence {
+	if b.providerFor(r) == nil {
+		return nil
+	}
+	switch r.Forge {
+	case model.ForgeGitHub:
+		return b.githubEvidenceLocked()
+	case model.ForgeGitLab:
+		return b.gitlabEvidenceLocked()
+	}
+	return nil
+}
+
+// leftoversStateLocked says whether a look can be made at all: off while
+// no forge that can give evidence is on. One whose tool is missing is still
+// on, not switched off: its clones are not checked, and the list says so
+// (#188 review 1: 7). Callers hold b.mu.
 func (b *Board) leftoversStateLocked() contract.LeftoversState {
-	if _, ok := b.opts.PRs.(source.PREvidence); !ok || b.opts.Inventory == nil || b.githubOffLocked() {
+	_, ghEv := b.opts.PRs.(source.PREvidence)
+	_, glEv := b.opts.GitLab.(source.PREvidence)
+	if b.opts.Inventory == nil || (!ghEv || b.githubSwitchedOffLocked()) && (!glEv || b.gitlabSwitchedOffLocked()) {
 		return contract.LeftoversOff
 	}
 	for _, s := range b.sources {
@@ -82,31 +163,63 @@ func (b *Board) startLeftoversLocked(ctx context.Context, now time.Time) {
 	if !b.leftoverAt.IsZero() && !b.leftoversDueLocked(now) {
 		return
 	}
-	repos, sessions, live := b.leftoverInputsLocked()
+	repos, sessions, live, unchecked := b.leftoverInputsLocked()
 	unread := b.leftoverUnreadLocked()
 	scope := b.leftoverScopeLocked()
 	if len(repos) == 0 {
 		// No repo on the board (yet: they resolve in the background):
 		// nothing is left over, and the ten minutes do not start. A folder
 		// git has not answered about may be in any repo: not checked.
-		partial := len(unread) > 0
+		partial := len(unread) > 0 || unchecked
 		if b.leftovers.State != contract.LeftoversReady || len(b.leftovers.Items) > 0 || len(b.leftovers.Held) > 0 || b.leftovers.Partial != partial {
 			b.leftovers = contract.Leftovers{State: contract.LeftoversReady, AsOf: now.UTC(), Items: []contract.Leftover{}, Held: []contract.HeldCount{}, Partial: partial}
 		}
 		b.leftoverScope = scope // the board as it is now: not due again until it changes
 		return
 	}
+	if slices.ContainsFunc(repos, func(r leftoverRepo) bool { return r.waitHost }) {
+		// A GitLab host glab has not answered about yet: the look waits for
+		// its answer, and the ten minutes do not start. The list says
+		// meanwhile that not everything was checked.
+		if b.leftovers.State != contract.LeftoversReady {
+			b.leftovers = contract.Leftovers{State: contract.LeftoversReady, AsOf: now.UTC(), Items: []contract.Leftover{}, Held: []contract.HeldCount{}}
+		}
+		b.leftovers.Partial = true
+		return
+	}
 	b.leftoverAt = now
 	b.leftoverSaw = b.mergedPRsLocked()
 	b.leftoverScope = scope
+	// Every GitLab host's stamp now: a definite no about one found while
+	// the look runs drops what it found there.
+	stamps := map[string]hostStamp{}
+	for h := range b.glHosts {
+		stamps[h] = b.hostStampLocked(h)
+	}
 	b.leftoverBusy = true
 	b.resolving.Add(1)
 	go func() {
 		defer b.resolving.Done()
-		lctx, cancel := context.WithTimeout(ctx, leftoverTimeout)
-		list := b.lookForLeftovers(lctx, repos, sessions, live, len(unread) > 0)
+		// One look for every evidence call in it: an adapter reads what it
+		// checks once per look (source.OncePerLook) once for all its clones.
+		lctx, cancel := context.WithTimeout(source.WithLook(ctx), leftoverTimeout)
+		// A definite no about a GitLab login that evidence finds is applied
+		// as it comes, and the board published with what the list held from
+		// that login gone (leftoverCoverageLocked), while the look goes on
+		// with the other repos (#188 review 1: 9).
+		gone := func(host string, err error) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.closed || ctx.Err() != nil {
+				return
+			}
+			b.applyLookLogoutLocked(host, err, stamps)
+			b.rebuildLocked()
+		}
+		list := b.lookForLeftovers(lctx, repos, sessions, live, len(unread) > 0, gone)
 		cancel()
 		list.AsOf = now.UTC()
+		list.Partial = list.Partial || unchecked
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.leftoverBusy = false
@@ -116,10 +229,34 @@ func (b *Board) startLeftoversLocked(ctx context.Context, now time.Time) {
 		if !slices.Equal(b.leftoverScopeLocked(), scope) {
 			// A repo joined, left or changed, or git's answer about a folder
 			// came or went, while the look ran: it did not see the board as
-			// it is now. The next look comes within a minute.
+			// it is now. The next look comes within a minute; until then no
+			// row offers a line to copy, as none was checked against it.
 			list.Partial = true
+			for i := range list.Items {
+				it := &list.Items[i]
+				it.RemoveCommand, it.NotSafe, it.GitLines = "", "", []string{}
+			}
 		}
+		b.leftoverPRs = map[string][]model.PRRef{}
+		for _, s := range sessions {
+			b.leftoverPRs[s.cardID] = s.prs
+		}
+		list = b.withoutRevokedLocked(list, stamps)
+		// A session whose merge request stopped being evidence while the
+		// look ran (a lookup found its project gone, its login waits for a
+		// check: the host's stamp did not move) is not shown, nor its row.
+		n := len(list.Items)
+		list.Items = slices.DeleteFunc(list.Items, b.sessionEvidenceLostLocked)
+		list.Partial = list.Partial || len(list.Items) < n
 		b.leftovers = list
+		b.leftoverStale = false
+		b.leftoverHosts = map[string]hostStamp{}
+		for _, r := range repos {
+			if st, ok := stamps[r.remote.Host]; ok && r.ev != nil && r.remote.Forge == model.ForgeGitLab {
+				b.leftoverHosts[r.remote.Host] = st
+			}
+		}
+		b.leftoverCoverageLocked()
 		b.rebuildLocked()
 	}()
 }
@@ -131,7 +268,8 @@ func (b *Board) startLeftoversLocked(ctx context.Context, now time.Time) {
 func (b *Board) leftoversDueLocked(now time.Time) bool {
 	gap := since(b.leftoverAt, now)
 	return gap >= leftoversEvery || gap >= leftoversSoonest &&
-		(b.leftoverSessionGoneLocked() || b.newMergeLocked() || !slices.Equal(b.leftoverScopeLocked(), b.leftoverScope))
+		(b.leftoverStale || b.leftoverSessionGoneLocked() || b.newMergeLocked() || !slices.Equal(b.leftoverScopeLocked(), b.leftoverScope) ||
+			slices.ContainsFunc(b.leftovers.Items, b.sessionEvidenceLostLocked))
 }
 
 // leftoverUnreadLocked returns the folders of the sessions that are on the
@@ -153,7 +291,8 @@ func (b *Board) leftoverUnreadLocked() []string {
 }
 
 // leftoverScopeLocked is what a look covers, sorted: each repo on the board
-// as git answered about it (main checkout, origin, whether it is clear), and
+// as git answered about it (main checkout, origin, whether it is clear, and
+// how the origin is reached: plain http, an ssh-like address), and
 // each folder git has not answered about. Callers hold b.mu.
 func (b *Board) leftoverScopeLocked() []string {
 	set := map[string]bool{}
@@ -166,7 +305,7 @@ func (b *Board) leftoverScopeLocked() []string {
 			continue
 		}
 		r := b.repos[f]
-		set[fmt.Sprintf("repo\x00%s\x00%s\x00%s\x00%v", r.MainRoot, r.Remote.Forge, r.Remote.Key(), r.OriginUnclear)] = true
+		set[fmt.Sprintf("repo\x00%s\x00%s\x00%s\x00%v\x00%v\x00%v", r.MainRoot, r.Remote.Forge, r.Remote.Key(), r.OriginUnclear, r.RemotePlain, r.RemoteBare)] = true
 	}
 	return slices.Sorted(maps.Keys(set))
 }
@@ -219,8 +358,10 @@ func (b *Board) leftoverSessionGoneLocked() bool {
 // leftoverInputsLocked collects the repos of the projects on the board, the
 // sessions that are leftovers themselves, and the folders of every other
 // session and terminal that is open (or may be: liveness unknown), which
-// hold the worktrees they sit in. Callers hold b.mu.
-func (b *Board) leftoverInputsLocked() ([]leftoverRepo, []leftoverSession, []string) {
+// hold the worktrees they sit in. unchecked: a session was left out for a
+// GitLab merge request what the board keeps about is no evidence now.
+// Callers hold b.mu.
+func (b *Board) leftoverInputsLocked() (_ []leftoverRepo, _ []leftoverSession, _ []string, unchecked bool) {
 	repos := map[string]leftoverRepo{}
 	live := map[string]bool{} // card ids with a live session
 	for _, c := range b.view.cards {
@@ -238,7 +379,10 @@ func (b *Board) leftoverInputsLocked() ([]leftoverRepo, []leftoverSession, []str
 			hasLiveWorker[p.V] = true
 		}
 	}
+	var demand map[string]bool // GitLab hosts lookups need, when asked for
+	off := map[model.Forge]bool{model.ForgeGitHub: b.githubSwitchedOffLocked(), model.ForgeGitLab: b.gitlabSwitchedOffLocked()}
 	var sessions []leftoverSession
+	var sessionKeys []model.SessionKey // each session's, in order
 	leftoverKeys := map[model.SessionKey]bool{}
 	leftoverTerms := map[string]bool{}
 	for _, c := range b.view.cards {
@@ -248,30 +392,59 @@ func (b *Board) leftoverInputsLocked() ([]leftoverRepo, []leftoverSession, []str
 		}
 		s := b.sessions[key]
 		repo := b.repoLocked(s.Folder)
-		// GitHub only: there is no evidence from any other forge yet, so a
-		// GitLab repo is never looked at (nothing is offered for removal).
-		// Every repo's checkouts are read all the same.
-		onGitHub := repo.Remote.Forge == model.ForgeGitHub && repo.Remote.Valid()
+		// A repo on a forge that gives evidence: GitHub, or GitLab on a host
+		// lookups may go to. One on no forge sitboard knows, or on one the
+		// user switched off, is never looked at (nothing is offered for
+		// removal), but its checkouts are read all the same: a worktree
+		// holding one is held back.
+		remote := b.shownRemoteLocked(repo)
+		ev := b.evidenceForLocked(remote)
+		// A clone of a forge sitboard knows that it cannot ask about now
+		// (gh or glab missing, no yes from glab for its host, a plain http
+		// GitLab origin): not checked, never clean (#160 review 3: 18, 22).
+		known := repo.Remote.Valid() && (repo.Remote.Forge == model.ForgeGitHub || repo.Remote.Forge == model.ForgeGitLab)
+		if repo.RemotePlain {
+			ev = nil
+		}
+		unasked := known && ev == nil && !off[repo.Remote.Forge]
+		unclear := repo.OriginUnclear || unasked
+		waitHost := false
+		if _, decided := b.glHosts[repo.Remote.Host]; unasked && repo.Remote.Forge == model.ForgeGitLab && !repo.RemotePlain && !decided &&
+			!b.gitlabOffLocked() {
+			if demand == nil {
+				demand = b.gitlabDemandLocked()
+			}
+			// Only a host a check is due for: one nothing asks about
+			// would keep the look waiting for good, and so would any host
+			// while glab is missing (no check runs then).
+			waitHost = demand[repo.Remote.Host]
+		}
 		if filepath.IsAbs(repo.MainRoot) && !b.plain[s.Folder] {
-			only := !onGitHub && !repo.OriginUnclear
-			r, seen := repos[repo.MainRoot]
+			r := leftoverRepo{root: repo.MainRoot, origin: repo.Remote, remote: remote, bare: repo.RemoteBare, ev: ev, projectID: c.ProjectID,
+				unclear: unclear, waitHost: waitHost, checkoutsOnly: ev == nil && !unclear, off: off}
+			if r.unclear || r.checkoutsOnly {
+				r.origin, r.remote, r.bare, r.ev = model.ForgeRepo{}, model.ForgeRepo{}, false, nil
+			}
+			was, seen := repos[repo.MainRoot]
 			switch {
 			case !seen:
-				repos[repo.MainRoot] = leftoverRepo{root: repo.MainRoot, remote: repo.Remote, projectID: c.ProjectID, unclear: repo.OriginUnclear, checkoutsOnly: only}
-			case r.checkoutsOnly != only || r.remote != repo.Remote:
+			case was.checkoutsOnly != r.checkoutsOnly || was.unclear != r.unclear || was.origin != r.origin || was.bare != r.bare:
 				// Two of its folders disagree about its origin (it changed
 				// between git's answers): not looked at, not checked.
-				r.unclear, r.checkoutsOnly = true, false
-				repos[repo.MainRoot] = r
+				r.unclear, r.checkoutsOnly, r.waitHost = true, false, was.waitHost || r.waitHost
+				r.origin, r.remote, r.bare, r.ev = model.ForgeRepo{}, model.ForgeRepo{}, false, nil
+			default:
+				r = was
 			}
+			repos[repo.MainRoot] = r
 		}
-		// Evidence from GitHub only, for every change the session created: one
-		// merge request (or a change of a forge not listed) is no proof that
-		// the work is merged, so the session is no leftover. Its folder still
-		// holds its worktree: it is in liveDirs below.
+		// Every change the session created on a forge that gives evidence:
+		// one elsewhere is no proof that the work is merged, so the session
+		// is no leftover. Its folder still holds its worktree: it is in
+		// liveDirs below.
 		var newest model.PullRequest
 		merged := false
-		if onlyGitHub(s.CreatedPRs) {
+		if b.allWithEvidenceLocked(s.CreatedPRs) {
 			newest, merged = b.allMergedLocked(s.CreatedPRs)
 		}
 		if !sessionLeftover(c, s.Ended, live[c.ID], hasLiveWorker[key], newest, merged, b.opts.Now()) {
@@ -279,11 +452,59 @@ func (b *Board) leftoverInputsLocked() ([]leftoverRepo, []leftoverSession, []str
 		}
 		sessions = append(sessions, leftoverSession{cardID: c.ID, name: c.Agent.Name, folder: s.Folder,
 			idleSince: c.Agent.StatusSince, pr: newest, prs: slices.Clone(s.CreatedPRs), root: repo.MainRoot, pid: s.PID})
-		leftoverKeys[key] = true
-		if s.TerminalID != "" {
-			leftoverTerms[s.TerminalID] = true
+		sessionKeys = append(sessionKeys, key)
+	}
+	// A session is no leftover this time (its folder holds its worktree),
+	// and the list is not checked in full, when what the board keeps about
+	// one of its GitLab merge requests is no evidence now: its site is one no
+	// repo here is asked about, so the list has no generation the page could
+	// drop its row by when that login changes (leftoverHosts, #188 review 1:
+	// 4); its project was found gone since, its lookup waits for the
+	// provider's renewed yes, or its host's login waits for a check (a
+	// refused token, a check that got no answer) (#188 review 1: 5).
+	sites := map[string]bool{}
+	for _, r := range repos {
+		if r.ev != nil && r.remote.Forge == model.ForgeGitLab {
+			sites[r.remote.Host] = true
 		}
 	}
+	stale := func(ref model.PRRef) bool {
+		return ref.Repo.Forge == model.ForgeGitLab && !sites[ref.Repo.Host] || b.gitlabEvidenceLostLocked(ref)
+	}
+	// A session whose evidence includes a GitLab site and another site too
+	// (another forge or host among its own changes, or the origin of the
+	// checkout it sits in) could show on that other site's row, which a
+	// logout of the GitLab site does not purge: not checked (#188 final
+	// check: 3).
+	type site struct {
+		forge model.Forge
+		host  string
+	}
+	mixed := func(ls leftoverSession) bool {
+		at := map[site]bool{}
+		gitlab := false
+		for _, ref := range ls.prs {
+			at[site{ref.Repo.Forge, ref.Repo.Host}] = true
+			gitlab = gitlab || ref.Repo.Forge == model.ForgeGitLab
+		}
+		if r := repos[ls.root]; r.ev != nil {
+			at[site{r.remote.Forge, r.remote.Host}] = true
+		}
+		return gitlab && len(at) > 1
+	}
+	kept := sessions[:0]
+	for i, ls := range sessions {
+		if slices.ContainsFunc(ls.prs, stale) || mixed(ls) {
+			unchecked = true
+			continue
+		}
+		kept = append(kept, ls)
+		leftoverKeys[sessionKeys[i]] = true
+		if t := b.sessions[sessionKeys[i]].TerminalID; t != "" {
+			leftoverTerms[t] = true
+		}
+	}
+	sessions = kept
 	var liveDirs []string
 	for k, s := range b.sessions {
 		if !s.Ended && s.Folder != "" && !leftoverKeys[k] {
@@ -301,19 +522,39 @@ func (b *Board) leftoverInputsLocked() ([]leftoverRepo, []leftoverSession, []str
 		out = append(out, r)
 	}
 	slices.SortFunc(out, func(a, c leftoverRepo) int { return cmp.Compare(a.root, c.root) })
-	return out, sessions, liveDirs
+	return out, sessions, liveDirs, unchecked
 }
 
-// onlyGitHub reports whether every change is a GitHub pull request.
-func onlyGitHub(refs []model.PRRef) bool {
-	return !slices.ContainsFunc(refs, func(r model.PRRef) bool { return r.Repo.Forge != model.ForgeGitHub })
+// gitlabEvidenceLostLocked reports whether what the board keeps about
+// GitLab merge request ref is no evidence now: its project was found gone,
+// its lookup waits for the provider's renewed yes, or its host's login waits
+// for a check (a refused token, a check that got no answer). None of these
+// moves the host's stamp. Callers hold b.mu.
+func (b *Board) gitlabEvidenceLostLocked(ref model.PRRef) bool {
+	if ref.Repo.Forge != model.ForgeGitLab {
+		return false
+	}
+	d := b.glHosts[ref.Repo.Host]
+	return b.goneRepos[ref.Repo] || b.pending[ref.Repo] || d.at.IsZero() || d.unanswered
 }
 
-// allMergedLocked returns the newest of the pull requests a session created,
-// when there is at least one and GitHub answered each as merged with a
-// merge time; a pull request it has no answer for fails. Pull requests
-// tied to the session some other way (its branch) do not count. Callers
-// hold b.mu.
+// sessionEvidenceLostLocked reports whether row it holds a session whose
+// own merge requests are no evidence now (gitlabEvidenceLostLocked), by the
+// look's sessions (b.leftoverPRs). Such a session was evidence when its look
+// started, and may have lost it while the look ran or since (#188 final
+// check: 4). Callers hold b.mu.
+func (b *Board) sessionEvidenceLostLocked(it contract.Leftover) bool {
+	return slices.ContainsFunc(it.Parts, func(p contract.LeftoverPart) bool {
+		return p.Kind == contract.LeftoverSession && slices.ContainsFunc(b.leftoverPRs[p.CardID], b.gitlabEvidenceLostLocked)
+	})
+}
+
+// allWithEvidenceLocked reports whether every change is on a forge that
+// gives evidence (evidenceForLocked). Callers hold b.mu.
+func (b *Board) allWithEvidenceLocked(refs []model.PRRef) bool {
+	return !slices.ContainsFunc(refs, func(r model.PRRef) bool { return b.evidenceForLocked(r.Repo) == nil })
+}
+
 // sessionLeftover reports whether the session of card c is a leftover: Idle
 // and finished, its terminal live, not ended, without a live worker, and
 // every pull request it created merged (merged; newest is the last of them to
@@ -323,6 +564,10 @@ func sessionLeftover(c contract.Card, ended, live, liveWorker bool, newest model
 		merged && since(newest.ClosedAt, now) >= doneWindow
 }
 
+// allMergedLocked returns the newest of the pull or merge requests a
+// session created, when there is at least one and its forge answered each as
+// merged with a merge time; one it has no answer for fails. Ones tied to the
+// session some other way (its branch) do not count. Callers hold b.mu.
 func (b *Board) allMergedLocked(refs []model.PRRef) (model.PullRequest, bool) {
 	var newest model.PullRequest
 	for _, ref := range refs {
@@ -337,11 +582,15 @@ func (b *Board) allMergedLocked(refs []model.PRRef) (model.PullRequest, bool) {
 	return newest, len(refs) > 0
 }
 
-// lookForLeftovers runs git and gh outside the lock and builds the list.
-// unresolved: git has not answered about the folder of some session on the
-// board.
-func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sessions []leftoverSession, live []string, unresolved bool) contract.Leftovers {
+// lookForLeftovers runs git and the forges' tools outside the lock and
+// builds the list. unresolved: git has not answered about the folder of some
+// session on the board. gone gets each GitLab site whose evidence found
+// glab's login gone, with that answer, as it comes; the site is not asked
+// again in this look.
+func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sessions []leftoverSession, live []string, unresolved bool,
+	gone func(host string, err error)) contract.Leftovers {
 	list := contract.Leftovers{State: contract.LeftoversReady, Items: []contract.Leftover{}, Held: []contract.HeldCount{}, Partial: unresolved}
+	goneHosts := map[string]bool{} // GitLab sites whose login evidence found gone
 	var procs []model.Proc
 	known := false
 	if b.opts.Folders != nil {
@@ -369,17 +618,21 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 		}
 		if r.checkoutsOnly {
 			// Only its checkouts count: the list is incomplete when they
-			// could not all be listed, or when its origin is on GitHub now
-			// (whatever failed after git read it).
-			if err != nil && !inv.WorktreesListed || !inv.Origin.IsZero() || inv.OriginUnclear {
+			// could not all be listed, when git failed before it read origin
+			// (which may name a forge now, #188 review 1: 8), or when its
+			// origin is now on a forge sitboard knows and the user did not
+			// switch off (whatever failed after git read it).
+			if err != nil && (!inv.WorktreesListed || !inv.OriginRead) || inv.OriginUnclear || !inv.Origin.IsZero() && !r.off[inv.Origin.Forge] {
 				list.Partial = true
 			}
 			continue
 		}
-		if err != nil || r.unclear || inv.Origin != r.remote {
+		if err != nil || r.unclear || inv.OriginUnclear || inv.OriginPlain || inv.Origin != r.origin || inv.OriginBare != r.bare {
 			// This repo could not be looked at, its origin names more than
-			// one repository, or not the one the board asks GitHub about:
-			// nothing from it, and the page says so.
+			// one repository, or not the one the board asks its forge about
+			// (another address, or the same path over the other transport,
+			// which under a GitLab subfolder is another project): nothing
+			// from it, and the page says so.
 			list.Partial = true
 			continue
 		}
@@ -398,7 +651,19 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 	var trees []tree                           // worktrees listed
 	looked := map[string]model.RepoInventory{} // repos looked at in full this time
 	itemOf := map[string]int{}                 // clone and pull request -> index in list.Items
-	for i, r := range repos {
+	// GitHub's clones first, then the others: GitLab's calls, which may be
+	// many and slow, cannot use up the look's time before GitHub is asked
+	// (#188 review 1: 11). What the time left no room for makes the list
+	// partial (ctx.Err below).
+	order := make([]int, len(repos))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(i, j int) int {
+		return cmp.Compare(forgeTurn(repos[i].remote.Forge), forgeTurn(repos[j].remote.Forge))
+	})
+	for _, i := range order {
+		r := repos[i]
 		if invs[i] == nil {
 			continue
 		}
@@ -408,18 +673,34 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 			looked[r.root] = inv
 			continue
 		}
-		// Fresh evidence only: the board's own lookups may answer from a
-		// cache, or with an older answer while GitHub limits the rate.
-		ev, err := b.opts.PRs.(source.PREvidence).Evidence(ctx, r.remote, names)
-		if err != nil {
-			list.Partial = true // no answer, no evidence: nothing from this repo
+		gitlab := r.remote.Forge == model.ForgeGitLab
+		if gitlab && goneHosts[r.remote.Host] {
+			list.Partial = true
 			continue
 		}
-		// A head whose pull requests GitHub may not all have given: merged
+		// Fresh evidence only: the board's own lookups may answer from a
+		// cache, or with an older answer while the forge limits the rate.
+		ev, err := r.ev.Evidence(ctx, r.remote, names)
+		if err != nil {
+			list.Partial = true // no answer, no evidence: nothing from this repo
+			if gitlab && (errors.Is(err, source.ErrNotLoggedIn) || errors.Is(err, source.ErrTokenRefused) || errors.Is(err, source.ErrLoginChanged)) {
+				goneHosts[r.remote.Host] = true
+				gone(r.remote.Host, err)
+			}
+			continue
+		}
+		// A head whose pull requests the forge may not all have given: merged
 		// work on it is held back, and work it does not show at all may be
 		// missing from the list.
 		partial = partial || len(ev.Incomplete) > 0
-		list.Partial = list.Partial || partial
+		list.Partial = list.Partial || partial || ev.RemoteWithheld
+		if ev.RemoteWithheld {
+			// Where each branch on the forge points is not passed on: none
+			// of them is listed (#188 review 1: 3).
+			for k := range ev.PRs {
+				ev.PRs[k].HeadRefOID = ""
+			}
+		}
 		if !partial {
 			looked[r.root] = inv
 		}
@@ -460,6 +741,7 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 			if it.Remote {
 				item.Parts = append(item.Parts, contract.LeftoverPart{Kind: contract.LeftoverRemoteBranch, Branch: it.PR.HeadBranch})
 			}
+			b.copyLines(&item, it, r.root)
 			itemOf[cloneKey(r.root, model.PRRef{Repo: it.PR.Repo, Number: it.PR.Number})] = len(list.Items)
 			list.Items = append(list.Items, item)
 		}
@@ -510,7 +792,7 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 		}
 		itemOf[cloneKey(s.root, model.PRRef{Repo: s.pr.Repo, Number: s.pr.Number})] = len(list.Items)
 		list.Items = append(list.Items, contract.Leftover{ProjectID: pid, PullRequest: pagePR(s.pr), MergedAt: s.pr.ClosedAt.UTC(),
-			Parts: []contract.LeftoverPart{sessionPart(s)}})
+			Parts: []contract.LeftoverPart{sessionPart(s)}, GitLines: []string{}})
 	}
 	for i := range list.Items {
 		it := &list.Items[i]
@@ -528,6 +810,68 @@ func (b *Board) lookForLeftovers(ctx context.Context, repos []leftoverRepo, sess
 	// A check with no answer, or the look's own time ran out: not all of it
 	// was checked.
 	list.Partial = list.Partial || git.unread || ctx.Err() != nil
+	return list
+}
+
+// applyLookLogoutLocked records what a look's GitLab evidence learned about
+// glab's login on host, as the issue lister's answers are: a login gone (the host is
+// no longer asked, and what the board keeps from it goes: forgetHostLocked),
+// a token GitLab refused (refusedLocked: the name is held and checked
+// again), or another account (loginChangedLocked). Each moves the host's
+// stamp, so the look's rows from it are not shown (withoutRevokedLocked).
+// One about a host decided again since the look started is older than that
+// decision and changes nothing. Callers hold b.mu.
+func (b *Board) applyLookLogoutLocked(host string, err error, stamps map[string]hostStamp) {
+	if st, known := stamps[host]; !known || b.hostStampLocked(host) != st {
+		return
+	}
+	switch {
+	case errors.Is(err, source.ErrLoginChanged):
+		b.loginChangedLocked(host)
+	case errors.Is(err, source.ErrTokenRefused):
+		b.refusedLocked(host)
+	default:
+		b.noteHostLocked(host, err)
+	}
+}
+
+// leftoverCoverageLocked drops from the published list what a GitLab site
+// it asked gave, once that site's login is no longer the one asked (its
+// stamp moved: a logout, a refused token, another account, a moved mount),
+// it has no yes now, or GitLab is off. What that login said is not shown,
+// rows and "nothing there" alike: the list says it is incomplete, and the
+// next look comes within a minute (#160 review 3: 24), and the site leaves
+// Snapshot.GitLabGenerations, for the page to drop what it holds from that
+// login (#160 review 3: 4). The held counts are summed across sites, so
+// they all go with it until the next look (#188 review 1: 10). Callers hold
+// b.mu.
+func (b *Board) leftoverCoverageLocked() {
+	for host, st := range b.leftoverHosts {
+		if !b.gitlabOffLocked() && b.glHosts[host].ok && b.hostStampLocked(host) == st {
+			continue
+		}
+		delete(b.leftoverHosts, host)
+		b.leftovers.Items = slices.DeleteFunc(slices.Clone(b.leftovers.Items), func(it contract.Leftover) bool {
+			return it.PullRequest.Forge == contract.ForgeGitLab && it.PullRequest.Host == host
+		})
+		b.leftovers.Held = []contract.HeldCount{}
+		b.leftovers.Partial, b.leftoverStale = true, true
+	}
+}
+
+// withoutRevokedLocked is a look's list without the rows from a GitLab host
+// lookups may not go to now, or whose stamp changed since the look started
+// (stamps): a login found gone meanwhile, even one back since, or GitLab
+// switched off and on. What was learned under that login is not shown; the
+// next look asks again. Callers hold b.mu.
+func (b *Board) withoutRevokedLocked(list contract.Leftovers, stamps map[string]hostStamp) contract.Leftovers {
+	list.Items = slices.DeleteFunc(list.Items, func(it contract.Leftover) bool {
+		if it.PullRequest.Forge != contract.ForgeGitLab {
+			return false
+		}
+		st, ok := stamps[it.PullRequest.Host]
+		return !ok || b.gitlabOffLocked() || !b.glHosts[it.PullRequest.Host].ok || b.hostStampLocked(it.PullRequest.Host) != st
+	})
 	return list
 }
 
@@ -678,7 +1022,9 @@ func sessionPart(s leftoverSession) contract.LeftoverPart {
 func (b *Board) Leftovers(context.Context) (contract.Leftovers, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.leftoverCoverageLocked()
 	l := b.leftovers
+	l.GitLabGenerations = b.gitlabGenerationsLocked() // its GitLab rows hold under the logins now (leftoverCoverageLocked)
 	if l.State == "" {
 		l.State = contract.LeftoversLoading
 	}
@@ -690,4 +1036,12 @@ func (b *Board) Leftovers(context.Context) (contract.Leftovers, error) {
 		l.Held = []contract.HeldCount{}
 	}
 	return l, nil
+}
+
+// forgeTurn is a forge's place in a look's order: GitHub's clones first.
+func forgeTurn(f model.Forge) int {
+	if f == model.ForgeGitHub {
+		return 0
+	}
+	return 1
 }

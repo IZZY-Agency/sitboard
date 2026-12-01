@@ -27,6 +27,8 @@ type MergeRequest struct {
 	Title         string
 	URL           string // MergeRequestURL(Host, Path, IID): built, never read from glab (on a host with a port, GitLab's webUrl must equal it)
 	SourceBranch  string
+	TargetBranch  string        // the branch it merges into
+	TargetDefault bool          // TargetBranch is the project's default branch (GitLab gave it, and they are the same)
 	State         model.PRState // locked (being merged) counts as open
 	Draft         bool
 	Checks        model.Checks // from the head pipeline

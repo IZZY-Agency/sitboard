@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -36,7 +37,9 @@ import (
 	"github.com/IZZY-Agency/sitboard/internal/adapters/procs"
 	"github.com/IZZY-Agency/sitboard/internal/adapters/tmux"
 	"github.com/IZZY-Agency/sitboard/internal/buildinfo"
+	"github.com/IZZY-Agency/sitboard/internal/contract"
 	"github.com/IZZY-Agency/sitboard/internal/core"
+	"github.com/IZZY-Agency/sitboard/internal/launch"
 	"github.com/IZZY-Agency/sitboard/internal/model"
 	"github.com/IZZY-Agency/sitboard/internal/server"
 	"github.com/IZZY-Agency/sitboard/internal/source"
@@ -64,6 +67,24 @@ func printLicenses(w io.Writer) {
 }
 
 func mainCode() int {
+	if isLeftovers(os.Args[1:]) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return leftoversCode(ctx, os.Args[2:], os.Stdout, os.Stderr, leftoversMachine())
+	}
+	if id, ok := launcherArgs(os.Args[1:]); ok {
+		return launcherCode(id, accountHome(), runtime.GOOS, launch.Env{
+			Out:      os.Stdout,
+			Getenv:   os.Getenv,
+			Terminal: isTerminal(os.Stdin),
+			Ask:      launch.AskTerminal(os.Stdin, os.Stdout),
+			Flush:    launch.FlushTerminal(os.Stdin),
+			Chdir:    os.Chdir,
+			Run:      launch.ShellRunner(os.Stdin, os.Stdout, os.Stderr),
+			Exec:     launch.ExecShell,
+			Hold:     launch.HoldTerminal(os.Stdin),
+		})
+	}
 	cfg, err := parseArgs(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -86,8 +107,11 @@ func mainCode() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	exe, _ := os.Executable() // none: starts answer the command to copy
 	env := runEnv{
 		home:     home,
+		account:  accountHome(),
+		exe:      exe,
 		out:      os.Stdout,
 		sources:  realSources,
 		open:     openBrowser,
@@ -102,6 +126,59 @@ func mainCode() int {
 		return 1
 	}
 	return 0
+}
+
+// launcherArgs says whether args are `start <ticket>`, the launcher a
+// start's new terminal session runs (internal/launch), and gives the ticket
+// ("" when not exactly one is given: the launcher then refuses).
+func launcherArgs(args []string) (string, bool) {
+	if len(args) == 0 || args[0] != launch.Subcommand {
+		return "", false
+	}
+	if len(args) != 2 {
+		return "", true
+	}
+	return args[1], true
+}
+
+// launcherCode runs the launcher on the ticket id, found in the tickets
+// folder under the account's home folder.
+func launcherCode(id, home, goos string, env launch.Env) int {
+	s := launch.Store{Dir: launch.Dir(home, goos), Home: home, Now: time.Now}
+	return launch.Main(s, id, env)
+}
+
+// launcherFor is what a start's new session runs: this binary, with its
+// tickets under the account's home folder. Without one it says why, in
+// words the page shows as they are. Under --no-state (noState) there is
+// none: that run writes nothing, a start ticket included.
+func launcherFor(env runEnv, noState bool) (*server.Launcher, string) {
+	switch {
+	case noState:
+		return nil, "sitboard runs with --no-state: it writes no start ticket"
+	case env.exe == "":
+		return nil, "sitboard cannot find its own path"
+	case env.account == "":
+		return nil, "sitboard cannot find this account's home folder"
+	}
+	// Each start checks the command again; a path no start can carry
+	// offers no terminal at all.
+	if _, err := launch.Command(env.exe, strings.Repeat("0", 32)); err != nil {
+		return nil, "sitboard's own path cannot go on a new session's command line"
+	}
+	return &server.Launcher{Bin: env.exe, Tickets: launch.Store{Dir: launch.Dir(env.account, env.goos), Home: env.account, Now: time.Now}}, ""
+}
+
+// accountHome is this account's home folder as the user database gives it,
+// absolute and clean; "" when it cannot be found. HOME is not used: the
+// server and the launcher a terminal runs (with that terminal's HOME) must
+// find the same tickets. (user.Current would fall back to HOME.)
+func accountHome() string {
+	u, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil || !filepath.IsAbs(u.HomeDir) || filepath.Clean(u.HomeDir) != u.HomeDir {
+		return ""
+	}
+	return u.HomeDir
 }
 
 type config struct {
@@ -130,7 +207,7 @@ func parseArgs(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&roots, "roots", "", "comma-separated folders; only agents working under them are shown")
 	fs.DurationVar(&cfg.staleAfter, "stale-after", 20*time.Minute, "a busy agent with no activity for this long is flagged stale")
 	fs.StringVar(&cfg.statePath, "state", "", "`file` for seen marks, what Catch-up marked read, pinned issues and project groupings (default: ~/Library/Application Support/sitboard/state.json on macOS; elsewhere sitboard/state.json under $XDG_STATE_HOME, or ~/.local/state)")
-	fs.BoolVar(&cfg.noState, "no-state", false, "keep seen marks, what Catch-up marked read, pinned issues and project groupings in memory only: no state file is read or written")
+	fs.BoolVar(&cfg.noState, "no-state", false, "keep seen marks, what Catch-up marked read, pinned issues and project groupings in memory only: no state file is read or written, and no start ticket is written")
 	fs.BoolVar(&cfg.version, "version", false, "print the version and exit")
 	fs.BoolVar(&cfg.licenses, "licenses", false, "print sitboard's licence and the third-party notices and exit")
 	if err := fs.Parse(args); err != nil {
@@ -179,6 +256,8 @@ type sources struct {
 	gitlab   core.GitLab       // nil: no GitLab source at all
 	issues   map[model.Forge]source.IssueLister
 	jumper   source.Jumper
+	openers  map[contract.StartTerminal]source.Opener // a start's new session, by terminal
+	toolDirs map[contract.StartTool]string            // the start tools' data folders, as their watchers have them
 }
 
 func realSources(cfg config, home string) sources {
@@ -193,10 +272,15 @@ func realSources(cfg config, home string) sources {
 		issues[model.ForgeGitLab] = gl
 	}
 	tm := tmux.New(tmux.Options{AgtermOf: claude.AgtermIDOf, Raise: term, Alive: claude.ProcessAlive})
+	codexHome := os.Getenv("CODEX_HOME")
 	return sources{
+		toolDirs: map[contract.StartTool]string{
+			contract.StartClaude: claude.DataDir(home),
+			contract.StartCodex:  codex.DataDir(home, codexHome),
+		},
 		watchers: []source.Watcher{
 			claude.New(claude.Options{Home: home, TmuxOwns: tm.Owns}),
-			codex.New(codex.Options{Home: home, CodexHome: os.Getenv("CODEX_HOME")}),
+			codex.New(codex.Options{Home: home, CodexHome: codexHome}),
 			term,
 		},
 		repos:   gitsrc.New(gitsrc.Options{}),
@@ -209,12 +293,18 @@ func realSources(cfg config, home string) sources {
 			model.FocusAgterm: term,
 			model.FocusTmux:   tm,
 		},
+		openers: map[contract.StartTerminal]source.Opener{
+			contract.StartAgterm: term,
+			contract.StartTmux:   tm,
+		},
 	}
 }
 
 // runEnv is what run takes from the outside world, so tests can replace it.
 type runEnv struct {
 	home    string
+	exe     string // sitboard's own binary, which a start's new session runs; "": starts answer copy
+	account string // this account's home folder, from the user database; the start tickets are under it; "": starts answer copy
 	out     io.Writer
 	sources func(config, string) sources
 	open    func(link string) error
@@ -230,6 +320,16 @@ type runEnv struct {
 	// takes the block's darker shades for a light terminal.
 	colour colour
 	light  bool
+}
+
+// selfPath is this binary's path, which the remove command Leftovers offers
+// names; "" when it cannot be told, and then none is offered.
+func selfPath() string {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 // run serves the board until ctx ends.
@@ -254,6 +354,7 @@ func run(ctx context.Context, cfg config, env runEnv) error {
 		State:      st,
 		StaleAfter: cfg.staleAfter,
 		Roots:      cfg.roots,
+		Self:       selfPath(),
 	})
 	statuses := make([]source.Status, 0, len(src.watchers)+3)
 	for _, w := range src.watchers {
@@ -315,13 +416,22 @@ func run(ctx context.Context, cfg config, env runEnv) error {
 		board.StartGitLabProbe(runCtx)
 	}
 
+	launcher, launcherOff := launcherFor(env, cfg.noState)
+	if launcher != nil {
+		// Tickets left by an earlier run go now, or when they expire.
+		launcher.Tickets.Sweep()
+	}
 	srv := newHTTPServer(runCtx, server.New(server.Options{
-		Board:    board,
-		Jumper:   src.jumper,
-		Token:    token,
-		Addr:     addr,
-		Assets:   server.Dist(),
-		Licenses: sitboard.Text(),
+		Board:       board,
+		Jumper:      src.jumper,
+		Openers:     src.openers,
+		ToolDirs:    src.toolDirs,
+		Launcher:    launcher,
+		LauncherOff: launcherOff,
+		Token:       token,
+		Addr:        addr,
+		Assets:      server.Dist(),
+		Licenses:    sitboard.Text(),
 	}))
 
 	// The token is per run and dies with the process; this is the only place it is printed.

@@ -28,10 +28,17 @@ func TestEmptySnapshotHasArraysNotNil(t *testing.T) {
 
 // keysOf lists the JSON object keys at every level, so two documents can be
 // compared by shape rather than by values.
+// dataKeys are the objects of the snapshot keyed by data: a map in Go.
+var dataKeys = map[string]bool{".gitlabGenerations": true}
+
 func keysOf(v any, path string, out map[string]bool) {
 	switch v := v.(type) {
 	case map[string]any:
 		for k, c := range v {
+			if dataKeys[path] { // its keys are values (GitLab sites), not the shape
+				keysOf(c, path+"{}", out)
+				continue
+			}
 			out[path+"."+k] = true
 			keysOf(c, path+"."+k, out)
 		}

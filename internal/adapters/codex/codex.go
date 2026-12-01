@@ -102,10 +102,7 @@ func New(opts Options) source.Watcher {
 	if now == nil {
 		now = time.Now
 	}
-	root := opts.CodexHome
-	if root == "" {
-		root = filepath.Join(opts.Home, ".codex")
-	}
+	root := DataDir(opts.Home, opts.CodexHome)
 	starts := proc.DefaultStarts()
 	return &adapter{
 		tuis: newTUIs(sameCodexHome(root, filepath.Join(opts.Home, ".codex"))),
@@ -113,6 +110,15 @@ func New(opts Options) source.Watcher {
 		holders: defaultHolders(), starts: starts,
 		tick: 2 * time.Second, liveTick: 4 * time.Second,
 	}
+}
+
+// DataDir is Codex's data folder: codexHome (CODEX_HOME) when set, else
+// .codex under the home folder home; the one the watcher reads.
+func DataDir(home, codexHome string) string {
+	if codexHome != "" {
+		return codexHome
+	}
+	return filepath.Join(home, ".codex")
 }
 
 func (a *adapter) Kind() source.Kind { return source.KindCodex }

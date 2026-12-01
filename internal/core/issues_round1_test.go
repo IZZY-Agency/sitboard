@@ -38,7 +38,7 @@ func newHostIssues() *hostIssues {
 	}
 }
 
-func (h *hostIssues) OpenIssues(ctx context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (h *hostIssues) OpenIssues(ctx context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	host := repos[0].Host
 	h.mu.Lock()
 	gate, err := h.gate[host], h.err[host]

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -170,7 +171,7 @@ func (r *resolver) ResolveTouch(ctx context.Context, folder string) (model.Repo,
 func (r *resolver) resolve(ctx context.Context, folder string) (model.Repo, error) {
 	outside := model.Repo{Root: folder, MainRoot: folder}
 
-	out, err := r.git(ctx, folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+	out, err := r.git(ctx, folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir")
 	if err != nil {
 		if notARepo(err) {
 			return outside, nil
@@ -178,11 +179,11 @@ func (r *resolver) resolve(ctx context.Context, folder string) (model.Repo, erro
 		return model.Repo{}, err // any other failure: git cannot tell
 	}
 	lines := splitLines(out)
-	if len(lines) != 2 || !filepath.IsAbs(lines[0]) || !filepath.IsAbs(lines[1]) {
+	if len(lines) != 3 || !filepath.IsAbs(lines[0]) || !filepath.IsAbs(lines[1]) || !filepath.IsAbs(lines[2]) {
 		return model.Repo{}, errors.New("gitsrc: an unexpected rev-parse answer")
 	}
-	repo := model.Repo{Root: lines[0], MainRoot: lines[0]}
-	if common := lines[1]; filepath.Base(common) == ".git" {
+	repo := model.Repo{Root: lines[0], MainRoot: lines[0], Linked: filepath.Clean(lines[1]) != filepath.Clean(lines[2])}
+	if common := lines[2]; filepath.Base(common) == ".git" {
 		repo.MainRoot = filepath.Dir(common)
 	}
 
@@ -199,13 +200,53 @@ func (r *resolver) resolve(ctx context.Context, folder string) (model.Repo, erro
 
 	// No origin is an answer (git says there is none); an origin git cannot
 	// read is not: the folder's repo is not known.
-	repo.Remote, repo.RemoteBare, repo.OriginUnclear, err = r.origin(ctx, repo.Root)
+	repo.Remote, repo.RemoteBare, repo.RemotePlain, repo.OriginUnclear, err = r.origin(ctx, repo.Root)
 	if err != nil {
 		return model.Repo{}, err
 	}
 	repo.Remotes, repo.RemotesUnclear = r.secondaryRemotes(ctx, repo.Root)
 	repo.GHResolved = r.ghResolved(ctx, repo.Root)
 	return repo, nil
+}
+
+// refHook: git may run a reference-transaction hook in root's repository,
+// from its hooks folder as git resolves it (core.hooksPath included) or set
+// in the config for that event; true also when that cannot be told. It is
+// asked apart from the inventory, which it never fails: a hooks path that is
+// no folder (core.hooksPath=/dev/null) holds no hook files.
+func (r *resolver) refHook(ctx context.Context, root string) bool {
+	out, err := r.git(ctx, root, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+	l := splitLines(out)
+	if err != nil || len(l) != 1 || !filepath.IsAbs(l[0]) {
+		return true
+	}
+	switch fi, err := os.Stat(l[0]); {
+	case err == nil && fi.IsDir():
+		fi, err := os.Stat(filepath.Join(l[0], "reference-transaction"))
+		switch {
+		case err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0:
+			return true
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return true
+		}
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return true
+	}
+	out, err = r.git(ctx, root, "config", "--null", "--get-regexp", `^hook\..*\.event$`)
+	if exitCode(err) == 1 {
+		return false // no hook set in the config
+	}
+	return err != nil || bytes.Contains(out, []byte("reference-transaction"))
+}
+
+// ignoreCase: root's repository has core.ignoreCase true, or it cannot be
+// read.
+func (r *resolver) ignoreCase(ctx context.Context, root string) bool {
+	out, err := r.git(ctx, root, "config", "--type=bool", "--get", "core.ignorecase")
+	if exitCode(err) == 1 {
+		return false // not set
+	}
+	return err != nil || strings.TrimSpace(string(out)) != "false"
 }
 
 // oidRe is a full commit id: SHA-1 or SHA-256.
@@ -218,6 +259,9 @@ func (r *resolver) Inventory(ctx context.Context, root string) (model.RepoInvent
 	// worktree's is under it.
 	out, err := r.git(ctx, root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir")
 	if err != nil {
+		// Whatever failed (git's "not a work tree" too: the folder may be
+		// a known repository's, unreadable for now), its checkouts are not
+		// known: the core holds what they could sit in (#160 review 3: 17).
 		return inv, err
 	}
 	lines := splitLines(out)
@@ -225,6 +269,8 @@ func (r *resolver) Inventory(ctx context.Context, root string) (model.RepoInvent
 		return inv, errors.New("gitsrc: not the main checkout of a repo")
 	}
 	inv.CommonDir = filepath.Clean(lines[2])
+	inv.RefHook = r.refHook(ctx, root)
+	inv.IgnoreCase = r.ignoreCase(ctx, root)
 	// The worktrees first (listing them reads no object): a caller keeps
 	// them when the rest fails, since one may sit inside another checkout.
 	out, err = r.git(ctx, root, "worktree", "list", "--porcelain", "-z")
@@ -294,14 +340,12 @@ func (r *resolver) Inventory(ctx context.Context, root string) (model.RepoInvent
 			inv.Branches[i].Symbolic = true
 		}
 	}
-	origin, _, unclear, err := r.origin(ctx, root)
+	origin, bare, plain, unclear, err := r.origin(ctx, root)
 	if err != nil {
 		return inv, err
 	}
-	inv.OriginUnclear = unclear
-	if origin.Forge == model.ForgeGitHub { // Leftovers is GitHub only
-		inv.Origin = origin
-	}
+	inv.Origin, inv.OriginBare, inv.OriginPlain, inv.OriginUnclear = origin, bare, plain, unclear
+	inv.OriginRead = true
 
 	// %P is the stash commit's parents: the first is the commit it was made on.
 	out, err = r.git(ctx, root, "stash", "list", "--format=%P%x00%gs")
@@ -326,36 +370,52 @@ func (r *resolver) Inventory(ctx context.Context, root string) (model.RepoInvent
 // github.com; for any other host a project path can be read from
 // (gitlab.ParseRemote), a GitLab one that the core keeps only when the host
 // is gitlab.com or one glab is logged in to (gitsrc runs no glab); zero when
-// there is no origin, more than one address, or none of these. unclear: more
-// than one address, one of them on GitHub (a GitHub repo whose name is
-// unknown).
-func (r *resolver) origin(ctx context.Context, root string) (remote model.ForgeRepo, bare, unclear bool, err error) {
+// there is no origin, more than one address, or none of these. bare: the
+// GitLab address is an ssh, git or scp-like one. plain: it is a plain http
+// one (gitlab.PlainRemote), or an ssh or git one on a port of its own
+// (gitlab.PortedRemote), whose project may be another instance's than the
+// one GitLab answers for over https: Leftovers never asks about it.
+// unclear: more than one address, one of them on GitHub or GitLab (a
+// repository whose name is unknown), or one address naming a project past
+// GitLab's limits (gitlab.OverDeepRemote).
+func (r *resolver) origin(ctx context.Context, root string) (remote model.ForgeRepo, bare, plain, unclear bool, err error) {
 	out, err := r.git(ctx, root, "remote", "get-url", "--all", "origin")
 	if err != nil {
 		if exitCode(err) == 2 { // 2: no such remote
-			return model.ForgeRepo{}, false, false, nil
+			return model.ForgeRepo{}, false, false, false, nil
 		}
-		return model.ForgeRepo{}, false, false, err
+		return model.ForgeRepo{}, false, false, false, err
 	}
-	remote, bare, unclear = forgeOfURLs(splitLines(out))
-	return remote, bare, unclear, nil
+	urls := splitLines(out)
+	remote, bare, unclear = forgeOfURLs(urls)
+	plain = remote.Forge == model.ForgeGitLab && (gitlab.PlainRemote(urls[0]) || gitlab.PortedRemote(urls[0]))
+	return remote, bare, plain, unclear, nil
 }
 
 // forgeOfURLs is the repository one remote's fetch addresses name, as origin
 // reads it: zero for none or several addresses; unclear when several and one
-// is on GitHub.
+// is on GitHub or GitLab, or one names a GitLab project past its limits.
 func forgeOfURLs(urls []string) (remote model.ForgeRepo, bare, unclear bool) {
 	if len(urls) != 1 {
-		return model.ForgeRepo{}, false, slices.ContainsFunc(urls, func(u string) bool { return slugFromURL(u) != "" })
+		// Several addresses, one of them on a forge: which repository it is
+		// cannot be told, and the board says so instead of leaving it out.
+		return model.ForgeRepo{}, false, slices.ContainsFunc(urls, onAForge)
 	}
 	if slug := slugFromURL(urls[0]); slug != "" {
 		return model.GitHubRepo(slug), false, false
 	}
 	// github.com keeps its stricter two-part rule above.
-	if host, path, bare, ok := gitlab.ParseRemote(urls[0]); ok && model.GitLabHostname(host) != model.GitHubHost {
+	host, path, bare, ok := gitlab.ParseRemote(urls[0])
+	switch {
+	case ok && model.GitLabHostname(host) == model.GitHubHost:
+		return model.ForgeRepo{}, false, false
+	case ok:
 		return model.GitLabRepo(host, path), bare, false
 	}
-	return model.ForgeRepo{}, false, false
+	// A project named past GitLab's limits: no name, but unclear, so
+	// Leftovers says the clone was not checked instead of leaving it out.
+	host, deep := gitlab.OverDeepRemote(urls[0])
+	return model.ForgeRepo{}, false, deep && model.GitLabHostname(host) != model.GitHubHost
 }
 
 // secondaryRemotes reads the remotes besides origin: each one's one fetch
@@ -467,6 +527,19 @@ func (r *resolver) ghResolved(ctx context.Context, root string) bool {
 		return exitCode(err) != 1 // 1: no such key
 	}
 	return len(splitLines(out)) > 0
+}
+
+// onAForge: u names a GitHub repository or a GitLab project, one past
+// GitLab's limits too.
+func onAForge(u string) bool {
+	if slugFromURL(u) != "" {
+		return true
+	}
+	if _, _, _, ok := gitlab.ParseRemote(u); ok {
+		return true
+	}
+	_, deep := gitlab.OverDeepRemote(u)
+	return deep
 }
 
 // operation reads the files git keeps in a worktree's own git folder for an
@@ -735,6 +808,46 @@ func (r *resolver) TreeStatus(ctx context.Context, dir string) (model.TreeStatus
 			st.Clean = false
 		}
 		// a bare entry is the old name of a rename; its own entry said "not clean"
+	}
+	return st, nil
+}
+
+// LastStatus reads the worktree at dir in one git process, `git status
+// --porcelain=v2 --branch`: the branch (Head, "" when detached), the commit
+// checked out (Tip), whether anything is changed or untracked (Clean), and
+// the ignored entries by matching folder (Ignored). It leaves out
+// TreeStatus's other reads, which the caller makes before it: it is the last
+// read before git removes a worktree.
+func (r *resolver) LastStatus(ctx context.Context, dir string) (model.TreeStatus, error) {
+	var st model.TreeStatus
+	out, err := r.gitQuiet(ctx, dir, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching")
+	if err != nil {
+		return st, err
+	}
+	st.Clean = true
+	fields := strings.Split(string(out), "\x00")
+	for i := 0; i < len(fields); i++ {
+		e := fields[i]
+		switch {
+		case e == "":
+		case strings.HasPrefix(e, "# branch.oid "):
+			st.Tip = strings.TrimPrefix(e, "# branch.oid ")
+		case strings.HasPrefix(e, "# branch.head "):
+			if h := strings.TrimPrefix(e, "# branch.head "); h != "(detached)" {
+				st.Head = "refs/heads/" + h
+			}
+		case strings.HasPrefix(e, "# "): // the other headers
+		case strings.HasPrefix(e, "! "):
+			st.Ignored++
+		case strings.HasPrefix(e, "2 "): // a rename: its old path follows
+			st.Clean = false
+			i++
+		default: // changed, unmerged or untracked
+			st.Clean = false
+		}
+	}
+	if !oidRe.MatchString(st.Tip) {
+		return st, errCannotTell
 	}
 	return st, nil
 }

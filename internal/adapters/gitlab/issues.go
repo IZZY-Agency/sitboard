@@ -25,13 +25,10 @@ import (
 const issueReposPerCall = 8
 
 // OpenIssues lists the open issues of repos on GitLab, read only (spike 15,
-// part 2 of #133). See Provider.OpenIssues.
-//
-// pinned is not asked on GitLab: a pin outside a project's listed 30 keeps
-// its number and link only, and RepoIssues.Pinned stays empty (#182). The
-// query is the same with or without pins (TestPinsDoNotChangeTheGitLabQuery).
-func (s *Source) OpenIssues(ctx context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
-	return s.p.OpenIssues(ctx, repos)
+// part 2 of #133), with what GitLab says of their pinned numbers (#182). See
+// Provider.OpenIssues.
+func (s *Source) OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
+	return s.p.OpenIssues(ctx, repos, pinned)
 }
 
 // OpenIssues lists the open issues of repos, in one read-only GraphQL call
@@ -52,7 +49,15 @@ func (s *Source) OpenIssues(ctx context.Context, repos []model.ForgeRepo, _ map[
 // A host that refuses the login, or glab saying it is logged in nowhere, is
 // source.ErrNotLoggedIn, and no row comes with it: the core asks one host a
 // call, so it can tell which host's login went.
-func (p *Provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo) ([]model.RepoIssues, error) {
+//
+// The pinned numbers of a project (pinned, model.PinsToAsk) are asked in
+// its own alias, only over a route verified in the current login generation
+// (pins.go) whose mount is the one the board chose them under (pinsUnder),
+// and only as many as fit the complexity its call's projects
+// leave and the host's pin room, in turn across looks (fitPins). What
+// GitLab lists of them is in RepoIssues.Pinned, open or closed; a number it
+// leaves out is model.PinUnseen, never gone.
+func (p *Provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	if p.off {
 		return nil, nil
 	}
@@ -80,7 +85,7 @@ func (p *Provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo) ([]m
 	var out []model.RepoIssues
 	var firstErr error
 	for _, host := range hosts {
-		got, err := p.hostIssues(ctx, host, byHost[host])
+		got, err := p.hostIssues(ctx, host, byHost[host], pinned)
 		switch {
 		case errors.Is(err, source.ErrNotLoggedIn):
 			return nil, err
@@ -130,19 +135,54 @@ func accountOf(raw []byte) string {
 	return *r.Data.CurrentUser.WebURL
 }
 
+// anonymous says whether raw, an issue answer, came for no login: GitLab
+// gave currentUser as null, with no error under it.
+func anonymous(raw []byte) bool {
+	var r struct {
+		Data struct {
+			CurrentUser json.RawMessage `json:"currentUser"`
+		} `json:"data"`
+		Errors []struct {
+			Path []any `json:"path"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(raw, &r) != nil || string(r.Data.CurrentUser) != "null" {
+		return false
+	}
+	for _, e := range r.Errors {
+		if len(e.Path) > 0 && e.Path[0] == "currentUser" {
+			return false
+		}
+	}
+	return true
+}
+
 // sameAccount records account as the one host's answers come for (in memory
 // only) and says whether it is the one recorded before. Another account is a
 // new login: host's login generation moves, what was cached from it goes
 // and its yes with it (as doubtLogin), so the next check asks glab afresh.
-// An answer read under an older stamp records nothing: it is dropped anyway
-// (keptIssues).
-func (p *Provider) sameAccount(host string, st authStamp, account string) bool {
-	if account == "" {
+// So is an answer with no login at all (anonymous: currentUser null) after
+// one for an account: the routes it verified and what it brought (a
+// confidential pin's title) go with it. An answer read under an older stamp
+// records nothing: it is dropped anyway (keptIssues).
+func (p *Provider) sameAccount(host string, st authStamp, account string, anonymous bool) bool {
+	if account == "" && !anonymous {
 		return true
 	}
 	defer p.lockAuth()()
 	if p.stampLocked(host) != st {
 		return true
+	}
+	if account == "" {
+		if p.accounts[host] == "" {
+			return true
+		}
+		delete(p.accounts, host)
+		p.newLoginLocked(host)
+		if h := p.hosts[host]; h.known {
+			delete(p.hosts, host)
+		}
+		return false
 	}
 	was, seen := p.accounts[host]
 	if !seen && len(p.accounts) >= 256 {
@@ -159,14 +199,51 @@ func (p *Provider) sameAccount(host string, st authStamp, account string) bool {
 	return false
 }
 
+// issuesCall is glab's arguments for one call about chunk, and the context
+// it runs under. A call with pinned numbers sends its GraphQL body on glab's
+// standard input (r1 F10): its numbers and paths stay out of the
+// arguments, which other users' process lists can read. A call without
+// pins passes them as fields.
+func issuesCall(ctx context.Context, host string, chunk []issueAsk) ([]string, context.Context, error) {
+	query := buildIssuesQuery(chunk)
+	vars := map[string]string{}
+	for i, a := range chunk {
+		vars["p"+strconv.Itoa(i)] = a.w.path
+	}
+	if !slices.ContainsFunc(chunk, func(a issueAsk) bool { return len(a.pins) > 0 }) {
+		args := []string{"api", "graphql", "--hostname", host, "-f", "query=" + query}
+		for i := range chunk {
+			k := "p" + strconv.Itoa(i)
+			args = append(args, "-f", k+"="+vars[k])
+		}
+		return args, ctx, nil
+	}
+	body, err := json.Marshal(map[string]any{"query": query, "variables": vars})
+	if err != nil {
+		return nil, nil, err
+	}
+	return []string{"api", "graphql", "--hostname", host, "--method", "POST", "--input", "-"}, runner.WithStdin(ctx, body), nil
+}
+
+// pinsUnder is repo's pinned numbers to ask (model.PinsToAsk) when the board
+// chose them under mount, the one of the route this look's calls are
+// admitted with (r1 F4); none otherwise.
+func pinsUnder(pinned map[model.ForgeRepo]model.PinsAsk, repo model.ForgeRepo, mount string) []int {
+	if ask, ok := pinned[repo]; ok && ask.Mount == mount {
+		return model.PinsToAsk(ask.Numbers)
+	}
+	return nil
+}
+
 // issueAsk is one project as glab is asked about it and as the board names it.
 type issueAsk struct {
 	repo model.ForgeRepo
 	w    where
+	pins []int // its pinned numbers this call asks (fitPins)
 }
 
 // hostIssues answers for repos, all on host (a name, no web port).
-func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.ForgeRepo) ([]model.RepoIssues, error) {
+func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	p.mu.Lock()
 	h, current := p.answerLocked(host, knownFor)
 	st := p.stampLocked(host)
@@ -190,6 +267,21 @@ func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.Fo
 		}
 		asks = append(asks, issueAsk{repo: r, w: where{host: host, path: path, site: r.Host, web: r.Path}})
 	}
+	// With a pin to ask on this host, glab's route is read and every call
+	// of the look is pinned to it (pins.go).
+	var route glabRoute
+	routed := false
+	for _, a := range asks {
+		if len(pinsUnder(pinned, a.repo, h.subfolder)) > 0 {
+			r, err := p.readRoute(ctx, host)
+			route, routed = r, err == nil && r.pinnable()
+			break
+		}
+	}
+	var env []string
+	if routed {
+		env = route.env(h.subfolder)
+	}
 	var firstErr error
 	incomplete, failed, answered := false, false, false
 	// Every glab process of this look starts under p.mu, after the rules of
@@ -197,7 +289,13 @@ func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.Fo
 	// check or a merge request lookup up to the start keeps the paths in.
 	ctx = runner.WithGate(ctx, p.admit(ctx, host, st, h.subfolder))
 	for start := 0; start < len(asks); start += issueReposPerCall {
-		chunk := asks[start:min(start+issueReposPerCall, len(asks))]
+		chunk := slices.Clone(asks[start:min(start+issueReposPerCall, len(asks))])
+		for i := range chunk {
+			if routed && p.verifiedFor(st, route, chunk[i].w) {
+				chunk[i].pins = pinsUnder(pinned, chunk[i].repo, h.subfolder)
+			}
+		}
+		p.fitPins(host, chunk)
 		// Before every call, not only the first: the login may have gone
 		// (found by a merge request lookup or a host check), its yes run out,
 		// the mount moved, or a 429 been met (here or by a merge request
@@ -207,14 +305,20 @@ func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.Fo
 		if err := p.stillAsk(host, st, h.subfolder); err != nil {
 			return p.keptIssues(host, st, h.subfolder, out), err
 		}
-		args := []string{"api", "graphql", "--hostname", host, "-f", "query=" + buildIssuesQuery(len(chunk))}
-		for i, a := range chunk {
-			args = append(args, "-f", "p"+strconv.Itoa(i)+"="+a.w.path)
+		args, callCtx, err := issuesCall(ctx, host, chunk)
+		if err != nil {
+			return p.keptIssues(host, st, h.subfolder, out), err
 		}
-		raw, err := p.exec(ctx, args...)
+		raw, err := p.execEnv(callCtx, env, args...)
 		if no := refusal(err); no != nil {
 			// The gate said no as the process was to start: nothing went out.
 			return p.keptIssues(host, st, h.subfolder, out), no
+		}
+		if carried := pinsCarried(chunk); carried > 0 && complexityRefused(stdoutOf(raw, err)) {
+			// GitLab scores the pins higher than pinsCost says: this call's
+			// projects wait for the next look, which asks them with fewer
+			// pins (no call is added to win the list back now).
+			p.lowerPinRoom(host, carried)
 		}
 		if err != nil {
 			var ee *runner.ExitError
@@ -266,10 +370,14 @@ func (p *Provider) hostIssues(ctx context.Context, host string, repos []model.Fo
 			}
 			continue
 		}
-		if !p.sameAccount(host, st, accountOf(raw)) {
+		account := accountOf(raw)
+		if !p.sameAccount(host, st, account, anonymous(raw)) {
 			// Another account than before: nothing read in this look is
 			// passed on, and the core drops what the old login brought.
 			return nil, errLoginChanged
+		}
+		if routed {
+			p.routeSeen(st, route, account, chunk)
 		}
 		out = append(out, got...)
 		if partial {
@@ -378,21 +486,33 @@ func (p *Provider) keptIssues(host string, st authStamp, sub string, out []model
 var issueFields = `webUrl issuesEnabled issues(state:opened,sort:UPDATED_DESC,first:` + strconv.Itoa(model.MaxRepoIssues) +
 	`){count nodes{iid title updatedAt milestone{title dueDate} labels(first:` + strconv.Itoa(model.MaxIssueLabels) + `){nodes{title}}}}`
 
-// buildIssuesQuery writes the query for n projects, $p0 to $p<n-1>. Only
-// integers and fixed text go into it. currentUser's address says which
-// instance answered (routeIs); it is null without a login.
-func buildIssuesQuery(n int) string {
+// buildIssuesQuery writes the query for asks, $p0 to $p<n-1>, with each
+// project's pinned numbers as one more issues connection, "pins", inside its
+// own alias. Only integers and fixed text go into it. currentUser's address
+// says which instance answered (routeIs); it is null without a login.
+func buildIssuesQuery(asks []issueAsk) string {
 	var q strings.Builder
 	q.WriteString("query(")
-	for i := range n {
+	for i := range asks {
 		if i > 0 {
 			q.WriteString(",")
 		}
 		fmt.Fprintf(&q, "$p%d:ID!", i)
 	}
 	q.WriteString("){currentUser{webUrl} ")
-	for i := range n {
-		fmt.Fprintf(&q, "p%d:project(fullPath:$p%d){...I} ", i, i)
+	for i, a := range asks {
+		if len(a.pins) == 0 {
+			fmt.Fprintf(&q, "p%d:project(fullPath:$p%d){...I} ", i, i)
+			continue
+		}
+		fmt.Fprintf(&q, "p%d:project(fullPath:$p%d){...I pins:issues(iids:[", i, i)
+		for j, n := range a.pins {
+			if j > 0 {
+				q.WriteString(",")
+			}
+			fmt.Fprintf(&q, `"%d"`, n)
+		}
+		fmt.Fprintf(&q, "],first:%d){nodes{%s}}} ", len(a.pins), pinFields)
 	}
 	q.WriteString("} fragment I on Project{")
 	q.WriteString(issueFields)
@@ -400,25 +520,58 @@ func buildIssuesQuery(n int) string {
 	return q.String()
 }
 
+// glIssue is one issue as issueFields and pinFields ask it.
+type glIssue struct {
+	IID       string `json:"iid"`
+	State     string `json:"state"` // pinFields only: opened, closed or locked
+	Title     string `json:"title"`
+	UpdatedAt string `json:"updatedAt"`
+	Milestone *struct {
+		Title   string  `json:"title"`
+		DueDate *string `json:"dueDate"`
+	} `json:"milestone"`
+	Labels *struct {
+		Nodes []*struct {
+			Title string `json:"title"`
+		} `json:"nodes"`
+	} `json:"labels"`
+}
+
+// openIssue is n as the board keeps it; ok is false for an iid that is not
+// one.
+func (n *glIssue) openIssue() (model.OpenIssue, bool) {
+	num, err := strconv.Atoi(n.IID)
+	if err != nil || !ValidIID(num) {
+		return model.OpenIssue{}, false
+	}
+	is := model.OpenIssue{Number: num, Title: n.Title, UpdatedAt: parseTime(n.UpdatedAt)}
+	if n.Milestone != nil {
+		is.Milestone = n.Milestone.Title
+		if n.Milestone.DueDate != nil {
+			is.MilestoneDue = parseDue(*n.Milestone.DueDate)
+		}
+	}
+	if n.Labels != nil {
+		for _, l := range n.Labels.Nodes {
+			if l != nil && len(is.Labels) < model.MaxIssueLabels {
+				is.Labels = append(is.Labels, l.Title)
+			}
+		}
+		// As GitHub's come: by name.
+		slices.SortStableFunc(is.Labels, func(x, y string) int { return cmp.Compare(strings.ToLower(x), strings.ToLower(y)) })
+	}
+	return is, true
+}
+
+// glProjectIssues is one project's answer. Its "pins" connection is read
+// apart (parsePinned), so a pins answer in a shape this build does not read
+// costs the project's list nothing.
 type glProjectIssues struct {
 	WebURL        *string `json:"webUrl"`
 	IssuesEnabled *bool   `json:"issuesEnabled"`
 	Issues        *struct {
-		Count *int `json:"count"`
-		Nodes *[]*struct {
-			IID       string `json:"iid"`
-			Title     string `json:"title"`
-			UpdatedAt string `json:"updatedAt"`
-			Milestone *struct {
-				Title   string  `json:"title"`
-				DueDate *string `json:"dueDate"`
-			} `json:"milestone"`
-			Labels *struct {
-				Nodes []*struct {
-					Title string `json:"title"`
-				} `json:"nodes"`
-			} `json:"labels"`
-		} `json:"nodes"`
+		Count *int        `json:"count"`
+		Nodes *[]*glIssue `json:"nodes"`
 	} `json:"issues"`
 }
 
@@ -452,7 +605,8 @@ func parseIssues(raw []byte, asks []issueAsk) (out []model.RepoIssues, partial b
 	if err := json.Unmarshal(raw, &r); err != nil || r.Data == nil {
 		return nil, false, errUnexpected
 	}
-	hurt := map[string]bool{} // alias -> an error names it or what is under it
+	hurt := map[string]bool{}     // alias -> an error names it or what is under it
+	pinsHurt := map[string]bool{} // alias -> an error names its pins or what is under them
 	for _, e := range r.Errors {
 		alias := ""
 		if len(e.Path) > 0 {
@@ -461,6 +615,11 @@ func parseIssues(raw []byte, asks []issueAsk) (out []model.RepoIssues, partial b
 		if alias == "" {
 			// An error that names no project may concern any of them.
 			return nil, false, errIncomplete
+		}
+		if sub, _ := pathAt(e.Path, 1); sub == "pins" && alias != "currentUser" {
+			// The pins' own: the project's answer stands without them.
+			pinsHurt[alias] = true
+			continue
 		}
 		hurt[alias] = true
 	}
@@ -511,32 +670,32 @@ func parseIssues(raw []byte, asks []issueAsk) (out []model.RepoIssues, partial b
 			if n == nil || len(ri.List) == model.MaxRepoIssues {
 				continue
 			}
-			num, err := strconv.Atoi(n.IID)
-			if err != nil || !ValidIID(num) {
-				continue
+			if is, ok := n.openIssue(); ok {
+				ri.List = append(ri.List, is)
 			}
-			is := model.OpenIssue{Number: num, Title: n.Title, UpdatedAt: parseTime(n.UpdatedAt)}
-			if n.Milestone != nil {
-				is.Milestone = n.Milestone.Title
-				if n.Milestone.DueDate != nil {
-					is.MilestoneDue = parseDue(*n.Milestone.DueDate)
-				}
-			}
-			if n.Labels != nil {
-				for _, l := range n.Labels.Nodes {
-					if l != nil && len(is.Labels) < model.MaxIssueLabels {
-						is.Labels = append(is.Labels, l.Title)
-					}
-				}
-				// As GitHub's come: by name.
-				slices.SortStableFunc(is.Labels, func(x, y string) int { return cmp.Compare(strings.ToLower(x), strings.ToLower(y)) })
-			}
-			ri.List = append(ri.List, is)
 		}
 		ri.Open = max(ri.Open, len(ri.List))
+		if len(a.pins) > 0 && !pinsHurt[alias] && routeIs(user.WebURL, a.w) {
+			// Only from the project's own instance, answering for a login.
+			var pins struct {
+				Pins json.RawMessage `json:"pins"`
+			}
+			if json.Unmarshal(gr, &pins) == nil {
+				ri.Pinned = parsePinned(pins.Pins, a.pins)
+			}
+		}
 		out = append(out, ri)
 	}
 	return out, partial, nil
+}
+
+// pathAt is the string at index i of an error's path, if there is one.
+func pathAt(path []any, i int) (string, bool) {
+	if i >= len(path) {
+		return "", false
+	}
+	s, ok := path[i].(string)
+	return s, ok
 }
 
 // sameProject says whether GitLab's address for a project is the one asked:

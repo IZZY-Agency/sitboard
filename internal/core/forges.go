@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -22,8 +23,9 @@ type GitLab interface {
 	// host may carry a web port ("host:8443").
 	Host(ctx context.Context, host string) error
 	// Subfolder is glab's subfolder setting for host ("gitlab" for GitLab at
-	// example.com/gitlab), "" for none or when host is not known now. No call.
-	Subfolder(host string) string
+	// example.com/gitlab), "" for none; current is false when host is not
+	// known now (then it says nothing). No call.
+	Subfolder(host string) (sub string, current bool)
 	// Failing is the line for the last failed call about host, "" when its
 	// last call answered.
 	Failing(host string) string
@@ -78,10 +80,19 @@ func (b *Board) noteHostLocked(host string, err error) hostDecision {
 	d := b.glHosts[host]
 	was := d
 	d.at, d.unanswered = b.now(), false
+	yes := false
 	switch {
 	case err == nil:
-		d.ok, d.why, d.sub = true, nil, b.opts.GitLab.Subfolder(host) // the check just read it
-		delete(b.issuesHold, model.GitLabHostname(host))              // a check made since the refusal says yes: issues may be asked again
+		// The check just read the mount; one no longer current is no answer,
+		// never the site's root (a pin made then would name another project).
+		sub, current := b.opts.GitLab.Subfolder(host)
+		if !current {
+			d.unanswered = true
+			break
+		}
+		yes = true
+		d.ok, d.why, d.sub = true, nil, sub
+		delete(b.issuesHold, model.GitLabHostname(host)) // a check made since the refusal says yes: issues may be asked again
 	case errors.Is(err, source.ErrNotLoggedIn):
 		d.ok, d.why, d.sub = false, source.ErrNotLoggedIn, ""
 	default:
@@ -106,7 +117,7 @@ func (b *Board) noteHostLocked(host string, err error) hostDecision {
 	if d.why != nil {
 		b.forgetHostLocked(host)
 	}
-	if err == nil {
+	if yes {
 		// One mount decision per name, for lookups and for display: when the
 		// subfolder moved, every site on the name takes it, and what was
 		// learned or shown under the old one goes (its merge requests, what
@@ -122,6 +133,7 @@ func (b *Board) noteHostLocked(host string, err error) hostDecision {
 		if was.ok && was.sub != d.sub {
 			b.forgetHostLocked(host)
 		}
+		b.bindLegacyPinsLocked()
 	}
 	all := errors.Is(err, source.ErrNoLogins)
 	if all {
@@ -186,6 +198,21 @@ func (b *Board) bumpHostLocked(host string) {
 		b.glEpoch++ // a cleared count could meet an old stamp again
 	}
 	b.glGen[host]++
+}
+
+// gitlabGenerationsLocked is Snapshot.GitLabGenerations now: for each GitLab
+// site the published Leftovers list asked, the stamp its look started under
+// (leftoverHosts), which is the glab host name's generation (hostStamp), so
+// a login change on one name leaves every other name's alone. A site whose
+// stamp moved since leaves the map (leftoverCoverageLocked); one asked again
+// under the new login comes back with the new stamp, never the old one. The
+// run's random token (listRun) keeps two runs apart. Callers hold b.mu.
+func (b *Board) gitlabGenerationsLocked() map[string]string {
+	g := make(map[string]string, len(b.leftoverHosts))
+	for site, st := range b.leftoverHosts {
+		g[site] = fmt.Sprintf("%s.%d.%d", b.listRun, st.epoch, st.host)
+	}
+	return g
 }
 
 // hostCurrentLocked says whether an answer about host from a check or

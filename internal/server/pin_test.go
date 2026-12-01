@@ -21,7 +21,7 @@ func newPinHarness() *harness {
 }
 
 func pinBody(repo string, number int, pinned bool) string {
-	return `{"forge":"github","host":"github.com","repo":"` + repo + `","number":` + strconv.Itoa(number) + `,"pinned":` + strconv.FormatBool(pinned) + `}`
+	return `{"forge":"github","host":"github.com","repo":"` + repo + `","key":"` + repo + `","number":` + strconv.Itoa(number) + `,"pinned":` + strconv.FormatBool(pinned) + `}`
 }
 
 // A pin reaches the board with the repository as the body names it; the
@@ -41,10 +41,27 @@ func TestIssuePinCallsBoardAndIsIdempotent(t *testing.T) {
 		t.Fatalf("pins after unpinning %v", h.board.pins)
 	}
 	// The largest number GitHub and GitLab use, and any other field ignored.
-	body := `{"forge":"github","host":"github.com","repo":"acme/widgets","number":2147483647,"pinned":true,"path":"/etc","title":"x"}`
+	body := `{"forge":"github","host":"github.com","repo":"acme/widgets","key":"acme/widgets","number":2147483647,"pinned":true,"path":"/etc","title":"x"}`
 	wantStatus(t, h.do(req(http.MethodPost, contract.PathIssuePin, body)), http.StatusNoContent)
 	if !h.board.pins["github|github.com|acme/widgets#2147483647"] {
 		t.Fatalf("pins %v", h.board.pins)
+	}
+}
+
+// An unpin with legacy reaches the board naming the 0.6.0 pin of the
+// number, and only that one; without it, the issue's own pin.
+func TestIssuePinPassesLegacy(t *testing.T) {
+	h := newPinHarness()
+	h.board.pins = map[string]bool{"github|github.com|acme/widgets#145": true, "github|github.com|acme/widgets#145@0.6.0": true}
+	legacy := strings.Replace(pinBody("acme/widgets", 145, false), `"pinned":false`, `"pinned":false,"legacy":true`, 1)
+	wantStatus(t, h.do(req(http.MethodPost, contract.PathIssuePin, legacy)), http.StatusNoContent)
+	if len(h.board.pins) != 1 || !h.board.pins["github|github.com|acme/widgets#145"] {
+		t.Fatalf("pins after the 0.6.0 unpin %v", h.board.pins)
+	}
+	h.board.pins["github|github.com|acme/widgets#145@0.6.0"] = true
+	wantStatus(t, h.do(req(http.MethodPost, contract.PathIssuePin, pinBody("acme/widgets", 145, false))), http.StatusNoContent)
+	if len(h.board.pins) != 1 || !h.board.pins["github|github.com|acme/widgets#145@0.6.0"] {
+		t.Fatalf("pins after the unpin %v", h.board.pins)
 	}
 }
 
@@ -64,13 +81,17 @@ func TestIssuePinRefusals(t *testing.T) {
 		{"unknown forge", nil, strings.Replace(ok, `"forge":"github"`, `"forge":"svn"`, 1), http.StatusBadRequest},
 		{"no host", nil, strings.Replace(ok, `"host":"github.com"`, `"host":""`, 1), http.StatusBadRequest},
 		{"no repo", nil, pinBody("", 1, true), http.StatusBadRequest},
+		{"no key", nil, strings.Replace(ok, `"key":"acme/widgets",`, ``, 1), http.StatusBadRequest},
+		{"empty key", nil, strings.Replace(ok, `"key":"acme/widgets"`, `"key":""`, 1), http.StatusBadRequest},
 		{"number 0", nil, pinBody("acme/widgets", 0, true), http.StatusBadRequest},
 		{"negative number", nil, pinBody("acme/widgets", -3, true), http.StatusBadRequest},
 		{"number 2^31", nil, pinBody("acme/widgets", 2147483648, true), http.StatusBadRequest},
 		{"fractional number", nil, strings.Replace(ok, `"number":1`, `"number":1.5`, 1), http.StatusBadRequest},
 		{"number as a string", nil, strings.Replace(ok, `"number":1`, `"number":"1"`, 1), http.StatusBadRequest},
-		{"no number", nil, `{"forge":"github","host":"github.com","repo":"acme/widgets","pinned":true}`, http.StatusBadRequest},
+		{"no number", nil, `{"forge":"github","host":"github.com","repo":"acme/widgets","key":"acme/widgets","pinned":true}`, http.StatusBadRequest},
 		{"pinned as a string", nil, strings.Replace(ok, `"pinned":true`, `"pinned":"yes"`, 1), http.StatusBadRequest},
+		{"a 0.6.0 pin pinned", nil, strings.Replace(ok, `"pinned":true`, `"pinned":true,"legacy":true`, 1), http.StatusBadRequest},
+		{"legacy as a string", nil, strings.Replace(pinBody("acme/widgets", 1, false), `"pinned":false`, `"pinned":false,"legacy":"yes"`, 1), http.StatusBadRequest},
 		{"empty body", nil, ``, http.StatusBadRequest},
 		{"body over 1 KiB", nil, long, http.StatusRequestEntityTooLarge},
 		{"form content type", func(r *http.Request) { r.Header.Set("Content-Type", "application/x-www-form-urlencoded") }, ok, http.StatusUnsupportedMediaType},
@@ -109,8 +130,9 @@ func TestIssuePinOnlyByPost(t *testing.T) {
 	}
 }
 
-// Too many pins is a 409 the page can name; a state file that cannot be
-// written is a 500 that says nothing more.
+// Too many pins and a press on a list that changed since (its key is not the
+// repository's key now, r1 F5) are 409s the page can name; a state file
+// that cannot be written is a 500 that says nothing more.
 func TestIssuePinBoardErrors(t *testing.T) {
 	h := newPinHarness()
 	h.board.pinErr = app.ErrTooManyPins
@@ -118,6 +140,12 @@ func TestIssuePinBoardErrors(t *testing.T) {
 	wantStatus(t, w, http.StatusConflict)
 	if got := strings.TrimSpace(w.Body.String()); got != "too many issues are pinned" {
 		t.Errorf("body %q", got)
+	}
+	h.board.pinErr = nil
+	w = h.do(req(http.MethodPost, contract.PathIssuePin, strings.Replace(pinBody("acme/widgets", 1, true), `"key":"acme/widgets"`, `"key":"acme/widgets@/old"`, 1)))
+	wantStatus(t, w, http.StatusConflict)
+	if got := strings.TrimSpace(w.Body.String()); got != "the issue list changed" || len(h.board.pins) != 0 {
+		t.Errorf("body %q, pins %v", got, h.board.pins)
 	}
 	h.board.pinErr = errors.New("state: rename: state.json: read-only file system")
 	w = h.do(req(http.MethodPost, contract.PathIssuePin, pinBody("acme/widgets", 1, true)))
@@ -133,8 +161,8 @@ func TestIssuePinNeedsAnExplicitPinned(t *testing.T) {
 	h := newPinHarness()
 	wantStatus(t, h.do(req(http.MethodPost, contract.PathIssuePin, pinBody("acme/widgets", 145, true))), http.StatusNoContent)
 	for name, body := range map[string]string{
-		"missing": `{"forge":"github","host":"github.com","repo":"acme/widgets","number":145}`,
-		"null":    `{"forge":"github","host":"github.com","repo":"acme/widgets","number":145,"pinned":null}`,
+		"missing": `{"forge":"github","host":"github.com","repo":"acme/widgets","key":"acme/widgets","number":145}`,
+		"null":    `{"forge":"github","host":"github.com","repo":"acme/widgets","key":"acme/widgets","number":145,"pinned":null}`,
 	} {
 		wantStatus(t, h.do(req(http.MethodPost, contract.PathIssuePin, body)), http.StatusBadRequest)
 		if !h.board.pins["github|github.com|acme/widgets#145"] || h.board.pinCalls != 1 {

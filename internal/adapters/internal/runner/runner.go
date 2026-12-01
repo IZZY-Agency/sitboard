@@ -8,10 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/IZZY-Agency/sitboard/internal/source"
 )
 
 // maxOutput caps what one call may return, so a misbehaving tool cannot fill
@@ -28,6 +29,12 @@ var ErrTooLarge = errors.New("output too large")
 // tests replace.
 type Func func(ctx context.Context, name string, args ...string) ([]byte, error)
 
+// ErrUndrained is a tool that exited 0 whose output could not all be read:
+// something it started kept its output open past the wait (WaitDelay); for
+// a detached tool (ExecDetached), also past the deadline, or it printed more
+// than is kept. What was read comes with it.
+var ErrUndrained = source.ErrUndrained
+
 // ExitError is a tool that ran and exited non-zero. Stderr is kept, capped, so
 // the caller can classify the failure; it is never logged.
 type ExitError struct {
@@ -37,6 +44,11 @@ type ExitError struct {
 }
 
 func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
+
+// ErrNotStarted is a process that could not be started (its executable
+// missing, not allowed to run): it did nothing. The error wraps why. A
+// gate's refusal (WithGate) is returned as it is.
+var ErrNotStarted = errors.New("not started")
 
 // ErrWarned is a tool that exited 0 but wrote to stderr, from ExecQuiet.
 var ErrWarned = errors.New("warned on stderr")
@@ -54,6 +66,21 @@ type gateKey struct{}
 // goes through (Admit).
 func WithGate(ctx context.Context, g Gate) context.Context {
 	return context.WithValue(ctx, gateKey{}, g)
+}
+
+type stdinKey struct{}
+
+// WithStdin returns ctx with body as the standard input of every process
+// started under it, so a caller can keep what it sends out of the
+// arguments, which other users' process lists can read.
+func WithStdin(ctx context.Context, body []byte) context.Context {
+	return context.WithValue(ctx, stdinKey{}, body)
+}
+
+// Stdin is ctx's standard input (WithStdin), nil for none.
+func Stdin(ctx context.Context) []byte {
+	b, _ := ctx.Value(stdinKey{}).([]byte)
+	return b
 }
 
 // ErrNotAdmitted is a gate that neither refused nor called start.
@@ -95,7 +122,7 @@ func ExecWithout(timeout time.Duration, quiet bool, drop func(name string) bool,
 }
 
 func execFunc(timeout time.Duration, quiet bool, drop func(string) bool, env []string) Func {
-	return run(timeout, quiet, func(cmd *exec.Cmd) {
+	return run(timeout, quiet, false, func(cmd *exec.Cmd) {
 		if len(env) > 0 || drop != nil {
 			cmd.Env = append(without(cmd.Environ(), drop), env...)
 		}
@@ -107,7 +134,7 @@ func execFunc(timeout time.Duration, quiet bool, drop func(string) bool, env []s
 // to another process.
 func ExecEnv(timeout time.Duration, env []string) Func {
 	env = append([]string{}, env...) // never nil: a nil Env means inherit all
-	return run(timeout, false, func(cmd *exec.Cmd) { cmd.Env = env })
+	return run(timeout, false, false, func(cmd *exec.Cmd) { cmd.Env = env })
 }
 
 // Clean returns a Func like ExecEnv whose processes also run in dir. It is
@@ -115,18 +142,37 @@ func ExecEnv(timeout time.Duration, env []string) Func {
 // sitboard was started in.
 func Clean(timeout time.Duration, dir string, env []string) Func {
 	env = append([]string{}, env...) // never nil: a nil Env would inherit
-	return run(timeout, false, func(cmd *exec.Cmd) {
+	return run(timeout, false, false, func(cmd *exec.Cmd) {
 		cmd.Env, cmd.Dir = env, dir
 	})
 }
 
-func run(timeout time.Duration, quiet bool, setup func(*exec.Cmd)) Func {
+// ExecDetached is ExecWithout (never quiet) for a tool that changes
+// something: see Detach.
+func ExecDetached(timeout time.Duration, drop func(name string) bool, env ...string) Func {
+	return run(timeout, false, true, func(cmd *exec.Cmd) {
+		cmd.Env = append(without(cmd.Environ(), drop), env...)
+		Detach(cmd)
+	})
+}
+
+// StopGrace is how long a detached process, and its group, has to end after
+// SIGTERM before it is killed. A variable for the tests only.
+var StopGrace = 5 * time.Second
+
+// run runs one process. detached: a tool that changes something (Detach),
+// whose leader's own exit 0 is its success, whatever happened to its output
+// or the deadline after it exited (ErrUndrained when either did).
+func run(timeout time.Duration, quiet, detached bool, setup func(*exec.Cmd)) Func {
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, name, args...)
-		setup(cmd)
+		if in := Stdin(ctx); in != nil {
+			cmd.Stdin = bytes.NewReader(in)
+		}
 		cmd.WaitDelay = time.Second
+		setup(cmd) // after: Detach sets a WaitDelay of its own
 		var out, errb capped
 		out.limit, errb.limit = maxOutput, stderrCap
 		cmd.Stdout, cmd.Stderr = &out, &errb
@@ -141,15 +187,24 @@ func run(timeout time.Duration, quiet bool, setup func(*exec.Cmd)) Func {
 		})
 		switch {
 		case started:
-			err = cmd.Wait() // a process that started is always waited for
+			superviseGroup(ctx, cmd) // before Wait reaps it
+			err = cmd.Wait()         // a process that started is always waited for
 		case startErr == nil:
 			return nil, err // the gate's refusal: no process
+		default:
+			return nil, fmt.Errorf("%s: %w: %w", name, ErrNotStarted, startErr)
+		}
+		if detached && started && cmd.ProcessState != nil && cmd.ProcessState.Success() && (err != nil || ctx.Err() != nil || out.over) {
+			return out.Bytes(), fmt.Errorf("%s: %w", name, ErrUndrained)
 		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%s: %w", name, ctx.Err())
 		}
 		if out.over {
 			return nil, fmt.Errorf("%s: %w", name, ErrTooLarge)
+		}
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+			return out.Bytes(), fmt.Errorf("%s: %w", name, ErrUndrained)
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {

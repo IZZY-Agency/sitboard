@@ -35,7 +35,10 @@
 // repository path and number of each, with when it was pinned, and when the
 // forge first reported it closed ("pinsClosed"; the pin goes 7 days later).
 // While the file holds a pin it is written as version 4, which 0.5.x and
-// earlier refuse to open; with none it is written as before.
+// earlier refuse to open; with none it is written as before. A GitLab pin's
+// host part holds its site and mount apart from the path (GitLabPinHost,
+// 1.0.0); 0.6.0 reads such a key, matches it to no project and keeps it, so
+// the file stays version 4.
 //
 // The file is JSON, written atomically (temp file, then rename) with mode 0600.
 // It is created on the first write, not on Open. Memory gives a store with no
@@ -191,6 +194,13 @@ type Store interface {
 	// are not pinned are ignored. A pin marked closed more than
 	// SeenRetention ago is dropped on the next write.
 	ReportPins(reports map[string]PinReport) error
+	// RekeyPins moves each pin named by a key of moves to the key it maps to,
+	// in one write (none when nothing moves), with its time and its closed
+	// mark: a key not pinned is skipped, and a pin moved onto one pinned
+	// already keeps the earlier time and closed mark of the two. A key not in
+	// PinKey's form is an error, and then nothing moves. After Close it
+	// returns ErrClosed.
+	RekeyPins(moves map[string]string) error
 
 	// Close stops saving: a write in progress finishes first, later changes
 	// stay in memory only. Call it before the state file's lock is released,
@@ -282,6 +292,23 @@ func ParsePinKey(key string) (forge, host, path string, number int, ok bool) {
 		return "", "", "", 0, false
 	}
 	return forge, host, path, n, true
+}
+
+// GitLabPinHost is the host part of a GitLab pin key (#182): the site (host
+// with its web port) and the mount the project's GitLab is served under,
+// apart from the project path under that mount: "gitlab.example.com/tools"
+// for GitLab under /tools, "gitlab.com/" for none. So a pin under a mount
+// and a project of the same full path on a GitLab at the site's root are two
+// pins. A 0.6.0 key's host part is the site alone, with the mount (as glab's
+// subfolder spelled it then) at the front of its path: SplitGitLabPinHost
+// says legacy.
+func GitLabPinHost(site, mount string) string { return site + "/" + mount }
+
+// SplitGitLabPinHost splits a GitLab pin key's host part (GitLabPinHost);
+// legacy is true for a 0.6.0 one, the site alone, whose mount is not known.
+func SplitGitLabPinHost(host string) (site, mount string, legacy bool) {
+	site, mount, found := strings.Cut(host, "/")
+	return site, mount, !found
 }
 
 // canonicalPinKey spells a valid key as the board does: a GitHub host and
@@ -1203,6 +1230,48 @@ func (s *fileStore) ReportPins(reports map[string]PinReport) error {
 			next.PinsClosed[key] = now
 		default:
 			continue
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return s.commit(next)
+}
+
+func (s *fileStore) RekeyPins(moves map[string]string) error {
+	for from, to := range moves {
+		if !validPinKey(from) || !validPinKey(to) {
+			return fmt.Errorf("state: a %d-byte or %d-byte pin key is not forge|host|path#number", len(from), len(to))
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed && s.path != "" {
+		return ErrClosed
+	}
+	pins, closed := prunePins(s.doc.Pins, s.doc.PinsClosed, s.now())
+	next := s.doc
+	next.Pins, next.PinsClosed = maps.Clone(pins), maps.Clone(closed)
+	changed := false
+	for _, k := range slices.Sorted(maps.Keys(moves)) {
+		from, to := canonicalPinKey(k), canonicalPinKey(moves[k])
+		at, ok := next.Pins[from]
+		if !ok || from == to {
+			continue
+		}
+		mark, marked := next.PinsClosed[from]
+		delete(next.Pins, from)
+		delete(next.PinsClosed, from)
+		if have, ok := next.Pins[to]; !ok || at.Before(have) {
+			next.Pins[to] = at
+			delete(next.PinsClosed, to)
+			if marked {
+				if next.PinsClosed == nil {
+					next.PinsClosed = map[string]time.Time{}
+				}
+				next.PinsClosed[to] = mark
+			}
 		}
 		changed = true
 	}

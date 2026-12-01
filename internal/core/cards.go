@@ -134,6 +134,7 @@ func (b *Board) deriveLocked(now time.Time) (view, map[string]model.SessionKey) 
 	v.issueRepos = b.issueReposOfLocked(remotes)
 	b.linkIssuesLocked(&v, keys, parents, projects)
 	v.gitlabHosts = b.gitlabHostsLocked()
+	v.gitlabGens = b.gitlabGenerationsLocked()
 	v.issues = b.issuesSummaryLocked(v.issueRepos)
 	v.umbrellas, v.groupings = b.groupLocked(projects, mainRoots, plainLive, b.qualifiedLocked(shown, parents, plainLive), now)
 
@@ -250,7 +251,7 @@ func (b *Board) cardLocked(s model.SessionFact, parent model.Known[model.Session
 		project.RepoForge = contract.Forge(remote.Forge)
 		project.RepoHost = remote.Host
 		project.OpenIssues = b.projectIssuesLocked(remote)
-		project.IssuesKey = b.issueKey(remote).Key()
+		project.IssuesKey = b.servedKeyLocked(remote)
 	}
 
 	card := contract.Card{
@@ -697,8 +698,9 @@ func jumpKind(s model.SessionFact, hasTerm bool) contract.JumpKind {
 
 // gitlabHostsLocked lists the hosts of every GitLab merge request the board
 // knows (on a card or not, so a catch-up item's link passes too) and of every
-// repository with listed issues, sorted; never nil. Only a host lookups may
-// go to now is listed (a merge request on any other is never shown), each
+// repository with listed issues or pinned rows served, sorted; never nil.
+// Only a host lookups may go to now is listed (a merge request on any other
+// is never shown), each
 // with glab's subfolder for it after a slash ("example.com/gitlab"). The page
 // links a GitLab address only on one of these hosts, under exactly that
 // subfolder.
@@ -723,6 +725,12 @@ func (b *Board) gitlabHostsLocked() []string {
 	}
 	for _, h := range b.issueHostsLocked() {
 		add(h)
+	}
+	// Leftovers' merge requests: the page links them too.
+	for _, it := range b.leftovers.Items {
+		if it.PullRequest.Forge == contract.ForgeGitLab && it.PullRequest.Host != "" {
+			add(it.PullRequest.Host)
+		}
 	}
 	slices.Sort(hosts)
 	return hosts

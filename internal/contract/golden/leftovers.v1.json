@@ -45,7 +45,13 @@
         }
       ],
       "waiting": true,
-      "ownSession": true
+      "ownSession": true,
+      "removeCommand": "",
+      "notSafe": "inUse",
+      "gitLines": [
+        "'git' '--git-dir' ~/'projects/alpha/.git' 'worktree' 'remove' ~/'projects/alpha/.worktrees/worker-d'",
+        "'git' '--git-dir' ~/'projects/alpha/.git' 'branch' '-D' 'worker-d/feature'"
+      ]
     },
     {
       "projectId": "p_5b0ca1eb8975",
@@ -89,7 +95,43 @@
         }
       ],
       "waiting": false,
-      "ownSession": false
+      "ownSession": false,
+      "removeCommand": "",
+      "notSafe": "ignored",
+      "gitLines": [
+        "'git' '--git-dir' ~/'projects/alpha/.git' 'worktree' 'remove' ~/'projects/alpha/.worktrees/worker-f'",
+        "'git' '--git-dir' ~/'projects/alpha/.git' 'branch' '-D' 'worker-f/feature'"
+      ]
+    },
+    {
+      "projectId": "p_5b0ca1eb8975",
+      "pullRequest": {
+        "forge": "github",
+        "host": "github.com",
+        "repo": "example-org/example-repo",
+        "number": 102,
+        "title": "Second placeholder title",
+        "url": "https://github.com/example-org/example-repo/pull/102",
+        "state": "merged",
+        "checks": "passing",
+        "review": "approved",
+        "draft": false
+      },
+      "mergedAt": "2026-11-13T06:00:00Z",
+      "parts": [
+        {
+          "kind": "branch",
+          "path": "~/projects/alpha",
+          "branch": "worker-g/feature",
+          "cardId": "",
+          "name": "",
+          "ignored": 0
+        }
+      ],
+      "waiting": false,
+      "ownSession": false,
+      "removeCommand": "~/'bin/sitboard' 'leftovers' 'remove' '--repo' ~/'projects/alpha' '--branch' 'worker-g/feature' '--at' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+      "gitLines": []
     }
   ],
   "held": [
@@ -102,5 +144,8 @@
       "count": 2
     }
   ],
-  "partial": false
+  "partial": false,
+  "gitlabGenerations": {
+    "gitlab.example.com": "5f3a9c1e7b2d4a60.0.3"
+  }
 }

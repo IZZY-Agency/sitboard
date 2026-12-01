@@ -24,7 +24,10 @@ type fakeTmux struct {
 	calls   [][]string
 	panes   string // list-panes output
 	clients string // list-clients output
-	fail    map[string]error
+	// newWindow is new-window's output (Open); select-window answers
+	// nothing.
+	newWindow string
+	fail      map[string]error
 }
 
 func (f *fakeTmux) run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -43,8 +46,10 @@ func (f *fakeTmux) run(_ context.Context, name string, args ...string) ([]byte, 
 		return []byte(f.panes), nil
 	case "list-clients":
 		return []byte(f.clients), nil
-	case "select-window", "select-pane", "switch-client":
+	case "select-window", "select-pane", "switch-client", "send-keys", "kill-window":
 		return nil, nil
+	case "new-window":
+		return []byte(f.newWindow), nil
 	}
 	return nil, errors.New("unexpected call " + cmd)
 }

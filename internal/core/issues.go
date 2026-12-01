@@ -66,6 +66,21 @@ func (b *Board) issueKey(r model.ForgeRepo) model.ForgeRepo {
 	return r
 }
 
+// servedKeyLocked is repository r's identity for open issues as the page
+// gets it (RepoIssues.Key, Project.IssuesKey): issueKey's Key, and for
+// GitLab "@/" and the mount of r's host's login yes after it (none without
+// a yes, when no list of r is served and no press on r is taken). The same
+// address under another mount is another project (#182): its key differs,
+// so the page never matches a list or a pin press of one to the other.
+// Callers hold b.mu.
+func (b *Board) servedKeyLocked(r model.ForgeRepo) string {
+	k := b.issueKey(r).Key()
+	if r.Forge != model.ForgeGitLab || k == "" {
+		return k
+	}
+	return k + "@/" + b.glHosts[r.Host].sub
+}
+
 // issueListerLocked is the lister for repo's forge, or nil when repo is not
 // Valid, its forge is off or has no lister, or it is a GitLab repository on a
 // host lookups may not go to (providerFor's rule). Callers hold b.mu.
@@ -419,7 +434,7 @@ func (b *Board) runIssueBatch(ctx context.Context, k issueBatch, repos []model.F
 		return
 	}
 	lctx, cancel := context.WithTimeout(ctx, issuesTimeout)
-	ans, err := k.l.OpenIssues(lctx, ask, look.asked)
+	ans, err := k.l.OpenIssues(lctx, ask, look.send)
 	timedOut := lctx.Err() != nil
 	cancel()
 	b.mu.Lock()
@@ -592,7 +607,14 @@ func (b *Board) applyIssueAnswersLocked(l source.IssueLister, ask []model.ForgeR
 		if old, ok := b.issues[k]; ok && old.State == model.RepoIssuesOK && ri.State != model.RepoIssuesOK {
 			purged = true
 		}
-		ri = b.carryPinAnswersLocked(b.issues[k], b.keepPinAnswersLocked(look, ri))
+		// A pin it now says unseen, of the answers that count, loses any
+		// details a tab may still show for it, which may be a confidential
+		// issue's: a purge too (r1 F8, r2 3), once while it stays unseen.
+		ri = b.keepPinAnswersLocked(look, ri)
+		if newlyUnseen(b.issues[k], ri) {
+			purged = true
+		}
+		ri = b.carryPinAnswersLocked(b.issues[k], ri)
 		b.noteAnswerLocked(k, ri)
 		b.issues[k] = ri
 		b.issuesReadAt[k] = arrived
@@ -615,6 +637,21 @@ func (b *Board) applyIssueAnswersLocked(l source.IssueLister, ask []model.ForgeR
 		}
 		b.refreshGitHubLineLocked()
 	}
+}
+
+// newlyUnseen: ri, an answer replacing old, says unseen (model.PinUnseen)
+// of a pin old did not already hold unseen, whatever old said of it before
+// (listed, answered, or nothing).
+func newlyUnseen(old, ri model.RepoIssues) bool {
+	was := map[int]bool{}
+	for _, p := range old.Pinned {
+		if p.State == model.PinUnseen {
+			was[p.Number] = true
+		}
+	}
+	return slices.ContainsFunc(ri.Pinned, func(p model.PinnedIssue) bool {
+		return p.State == model.PinUnseen && !was[p.Number]
+	})
 }
 
 // hideHostIssuesLocked drops what was listed from every site of GitLab host
@@ -704,7 +741,7 @@ func (b *Board) issuesSummaryLocked(repos []model.ForgeRepo) contract.IssuesSumm
 	noAgent, known := 0, false
 	for _, r := range repos {
 		sum.Open += b.projectIssuesLocked(r).Open
-		if n, ok := b.issueNoAgent[b.issueKey(r).Key()]; ok {
+		if n, ok := b.issueNoAgent[b.servedKeyLocked(r)]; ok {
 			noAgent, known = noAgent+n, true
 		}
 	}
@@ -798,13 +835,14 @@ func (b *Board) Issues(context.Context) (contract.Issues, error) {
 }
 
 // issueHostsLocked lists the GitLab hosts of the repositories with listed
-// issues, so the page may link them even with no merge request there.
-// Callers hold b.mu.
+// issues or pinned rows served, so the page may link them even with no
+// merge request there. Callers hold b.mu.
 func (b *Board) issueHostsLocked() []string {
 	var hosts []string
 	for _, ri := range b.issues {
 		r := ri.Repo
-		if r.Forge == model.ForgeGitLab && ri.State == model.RepoIssuesOK && len(ri.List) > 0 && b.issueListerLocked(r) != nil {
+		if r.Forge == model.ForgeGitLab && ri.State == model.RepoIssuesOK && b.issueListerLocked(r) != nil &&
+			(len(ri.List) > 0 || len(b.pinnedRowsLocked(r, nil)) > 0) {
 			hosts = append(hosts, r.Host)
 		}
 	}

@@ -32,7 +32,7 @@ const issueReposPerCall = 20
 // The pinned numbers of a repository are asked in its own alias, as
 // issue(number:) aliases: the same call, no extra one; only integers go into
 // the query text.
-func (p *provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (p *provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	if p.off {
 		return nil, nil
 	}
@@ -48,7 +48,7 @@ func (p *provider) OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinn
 			continue
 		}
 		seen[r] = true
-		asks = append(asks, issueAsk{repo: r, slug: slug, owner: owner, name: name, pins: model.PinsToAsk(pinned[r])})
+		asks = append(asks, issueAsk{repo: r, slug: slug, owner: owner, name: name, pins: model.PinsToAsk(pinned[r].Numbers)})
 	}
 	if len(asks) == 0 {
 		return nil, nil

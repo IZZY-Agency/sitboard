@@ -8,7 +8,7 @@
 // The general words ("pull and merge requests", "pull or merge request",
 // "approval needed") are the wording chosen for GitLab;
 // each lives here once so a different choice is a one-line change.
-import type { Forge, PullRequest } from '../contract.gen';
+import type { Forge, PullRequest, StartMode, StartTerminal, StartTool } from '../contract.gen';
 
 /** True when the board shows GitLab merge requests (Index.gitlabHosts). */
 export function hasGitLab(gitlabHosts: readonly string[]): boolean {
@@ -131,7 +131,113 @@ export function pinLabel(n: number): string {
 export const PINS_UNSAVED_BEFORE = 'Nothing here is saved: sitboard runs with ';
 export const PINS_UNSAVED_AFTER = ', or could not write its state file when it started, so what you pin lasts until it stops.';
 
-/** The card line for issues its session's own gh or glab commands named. */
+// Starting an agent on an issue (#34). sitboard opens a NEW terminal session
+// that shows the start command and runs it only on the owner's Enter there;
+// it types nothing. Every word after a start says the session waits for
+// Enter there.
+
+/** The tool a start runs, by name. */
+export function toolName(t: StartTool): string {
+  return t === 'claude' ? 'Claude Code' : 'Codex';
+}
+
+/** A start mode, by name: the owner's own permission setting, or plan. */
+export function modeName(m: StartMode): string {
+  return m === 'plan' ? 'plan' : 'your setting';
+}
+
+/** The button that sends a start: the terminal it opens a session in, or showing the command to copy. */
+export function startButton(t: StartTerminal): string {
+  return t === 'copy' ? 'Show command' : `Open in ${t}`;
+}
+
+/** What a start opens in each terminal: agterm a session, tmux a window. */
+function startPlace(t: 'agterm' | 'tmux'): string {
+  return t === 'tmux' ? 'tmux window' : 'agterm session';
+}
+
+/** After a start, first, in strong type: the new session is open, or may be (the terminal did not answer). */
+export function startOpened(t: 'agterm' | 'tmux', opened: 'new' | 'maybe'): string {
+  return `A new ${startPlace(t)} ${opened === 'maybe' ? 'may be' : 'is'} open:`;
+}
+
+/** After a start, then: the session shows the command and runs it only on the owner's Enter there. */
+export function startWaits(tool: StartTool, opened: 'new' | 'maybe'): string {
+  return `${opened === 'maybe' ? 'if so, it' : 'it'} shows the command and waits for your Enter there to start ${toolName(tool)}; Ctrl-C there cancels.`;
+}
+
+/** The row's link on an issue with no agent seen. */
+export const START_LINK = 'start an agent';
+
+/** The row's tag while its start's result is shown: where the new session waits for Enter. */
+export function startWaitsTag(t: 'agterm' | 'tmux', opened: 'new' | 'maybe'): string {
+  return `${opened === 'maybe' ? 'may wait' : 'waits'} in ${t}`;
+}
+
+/** The worktree box: Claude Code works in issue-N (reused when an earlier start made it), Codex names its own. */
+export function worktreeLabel(tool: StartTool, n: number): string {
+  return tool === 'claude' ? `the worktree issue-${n} (the one from an earlier start, if it exists)` : 'a worktree of its own: Codex names its worktree itself';
+}
+
+/** Over the command before a start: where it is shown, and that it runs only on Enter. */
+export function startPreview(t: StartTerminal, folder: string): string {
+  return t === 'copy' ? `The command to run in ${folder}:` : `A new ${startPlace(t)} in ${folder} shows this and runs it on your Enter:`;
+}
+
+/** Under the command after a start. */
+export function startAfter(folder: string, n: number): string {
+  return `In ${folder}. A second start of #${n} waits a minute.`;
+}
+
+/** The copy block's lead, in strong type. */
+export const NO_TERMINAL = 'No terminal to open:';
+
+/** Why nothing opened when a start asked for terminal t answers the command to copy: t was found not ready before anything was made. */
+export function notReady(t: 'agterm' | 'tmux'): string {
+  return `${t} could not open a session now`;
+}
+
+/** Why nothing opened, after the copy block's lead: the server's words, or that no terminal was found ('' from it). */
+export function noTerminalWhy(why: string): string {
+  return why || 'sitboard found neither agterm nor tmux';
+}
+
+/** The copy block's words after the lead: why nothing opened ('' when no terminal was found), and where to run it. */
+export function noTerminalText(why: string, folder: string): string {
+  return ` ${noTerminalWhy(why)}. Run this in ${folder}:`;
+}
+
+/** How long the page waits for sitboard's answer to a start or a preview. */
+export const START_WAIT_SECONDS = 20;
+
+/** The note of a start that got no answer in time: a session may be open. */
+export function startLate(t: 'agterm' | 'tmux'): string {
+  return `sitboard did not answer within ${START_WAIT_SECONDS} seconds: look in ${t} before you start again`;
+}
+
+/** A preview that got no answer in time. */
+export const START_LATE_PREVIEW = `sitboard did not answer within ${START_WAIT_SECONDS} seconds`;
+
+/** Why the server holds a start (its 429 answer): another start is out, one was asked for a moment ago (no agent runs before the Enter in its session), or not said. */
+export type StartHold = 'busy' | 'recent' | '';
+
+/** What the form says while the server holds a start: why, as far as its answer tells, and for how long. */
+export function startHeld(why: StartHold, seconds: number): string {
+  const wait = `${seconds} second${seconds === 1 ? '' : 's'}`;
+  if (why === 'busy') return `Another start is under way: sitboard takes the next start in ${wait}.`;
+  if (why === 'recent') return `A start was asked for a moment ago: sitboard takes the next one in ${wait}.`;
+  return `sitboard holds starts for a moment: it takes the next start in ${wait}.`;
+}
+
+/** After a start whose answer names another command than the one approved: no copy is offered. */
+export const START_DIFFERS_COPY = 'sitboard answered a different command from the one shown before, so it is not offered to copy. Read it before you run anything.';
+export const START_DIFFERS_OPEN = 'The new session shows a different command from the one shown before: read it there before you press Enter.';
+
+/** What the form says when no tool can start. */
+export const NO_START_TOOL = 'Neither Claude Code nor Codex was found on this machine.';
+
+/** What the form says when this tab lost its key. */
+export const START_UNAUTHORIZED = 'This tab lost its key: open the link sitboard printed in the terminal when it started.';
 export const LOOKED_AT = 'looked at';
 
 /** A repository's note when the Agent filter "No agent seen" leaves none of its listed issues (" in 0.5.0" or ""). */

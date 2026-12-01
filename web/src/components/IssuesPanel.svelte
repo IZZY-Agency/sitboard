@@ -3,13 +3,16 @@
   // projects, read only, grouped by milestone, each with the agents on the
   // board that are on it or looked at it; pinned issues lead their repository. A non-modal dialog on the
   // right like Catch-up; Escape, Close or a click outside closes it.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import ActionNotice from './ActionNotice.svelte';
   import type { Notice } from '../data/store.svelte';
   import { fade, fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { Card, IssuePinRequest, IssuesSummary, OpenIssue, Project, RepoIssues } from '../contract.gen';
   import type { IssuesState } from '../data/issues.svelte';
+  import { phaseLine, type StartState } from '../data/start.svelte';
+  import { startFolders, startKey } from '../data/start';
+  import IssueStart from './IssueStart.svelte';
   import {
     agentSeen,
     agentTags,
@@ -18,6 +21,7 @@
     NO_MILESTONE,
     openIssueHref,
     passesAgent,
+    pinKey,
     repoIssuesHref,
     sectionsFor,
     withPins,
@@ -39,6 +43,8 @@
     pinLabel,
     PINS_UNSAVED_AFTER,
     PINS_UNSAVED_BEFORE,
+    START_LINK,
+    startWaitsTag,
   } from '../data/words';
   import { when } from '../data/time';
   import { ms as motionMs, VIEW_MS } from '../motion';
@@ -54,6 +60,7 @@
     gitlabHosts = [],
     cards = new Map(),
     onpin,
+    st,
     notice = null,
     ondismiss,
     toggle,
@@ -75,6 +82,8 @@
     cards?: ReadonlyMap<string, Card>;
     /** Pins or unpins an issue (shown at once, taken back on a refusal). */
     onpin?: (repoKey: string, req: IssuePinRequest) => void;
+    /** Starts of agents on issues with no agent seen (#34); none offered without it. */
+    st?: StartState;
     /** A refused pin's notice: shown inside the panel, in its tab order, while it is open. */
     notice?: Notice | null;
     ondismiss?: () => void;
@@ -89,7 +98,21 @@
   let picked = $state<string | null>(null);
   // The Agent filter; it combines with the milestone one.
   let agent = $state<AgentFilter>('any');
-
+  // The issue (startKey) whose start choices are open under its row.
+  let starting = $state<string | null>(null);
+  function toggleStart(sk: string) {
+    if (starting === sk || st?.phase(sk)) {
+      st?.dismiss(sk);
+      if (starting === sk) starting = null;
+    } else starting = sk;
+  }
+  // The choices or a result closed (Cancel, Close, Escape): focus goes back to the row's start link, or the panel without one.
+  async function closeStart(sk: string) {
+    if (starting === sk) starting = null;
+    await tick();
+    const go = panel?.querySelector<HTMLElement>(`button.go[data-start="${CSS.escape(sk)}"]`);
+    (go ?? panel)?.focus();
+  }
   // The list with the pins pressed here that it does not show yet.
   const data = $derived(is.data ? withPins(is.data, is.pins) : null);
   const sections = $derived(sectionsFor(data, projects));
@@ -131,7 +154,33 @@
   const shows = (i: OpenIssue) => (active === null || clean(i.milestone) === active) && passesAgent(i, agentOn, cards);
   // Pinned rows outside the listed ones are not judged by either filter: shown only with both at All and Any.
   const unfiltered = $derived(active === null && agentOn === 'any');
-  const pinReq = (r: RepoIssues, i: OpenIssue, pinned: boolean): IssuePinRequest => ({ forge: r.forge, host: r.host, repo: r.repo, number: i.number, pinned });
+  // The rows listed now, by startKey: a start's result whose row is not among them is said at the top of the panel.
+  // A 0.6.0 pin (known by its number only) is not the issue a start was on, even with the same number: it holds no result.
+  const rowKeys = $derived(
+    new Set(
+      sections.flatMap((s) =>
+        s.repo.state === 'ok' ? [...s.repo.issues.filter(shows), ...(unfiltered ? s.repo.pinned.filter((i) => i.legacy !== true) : [])].map((i) => startKey(s.repo.key, i.number)) : [],
+      ),
+    ),
+  );
+  const unlisted = $derived(st ? st.shown().filter(([k]) => !rowKeys.has(k)) : []);
+  // "#N of repo" for a start key, named as its repository's list names it.
+  function startName(sk: string): string {
+    const at = sk.lastIndexOf('#');
+    const key = sk.slice(0, at);
+    const repo = sections.find((s) => s.repo.key === key)?.repo.repo;
+    return `#${sk.slice(at + 1)} of ${clean(repo ?? key)}`;
+  }
+
+  const pinReq = (r: RepoIssues, i: OpenIssue, pinned: boolean): IssuePinRequest => ({
+    forge: r.forge,
+    host: r.host,
+    repo: r.repo,
+    key: r.key,
+    number: i.number,
+    pinned,
+    legacy: i.legacy === true,
+  });
   // What a repository says when the filters leave none of its listed issues.
   function noneNote(r: RepoIssues): string {
     const ms = active === null ? '' : ` in ${msName(active)}`;
@@ -147,7 +196,7 @@
   let follow: string | null = null;
   const pinOf = (key: string) => panel?.querySelector<HTMLElement>(`[data-pin="${CSS.escape(key)}"]`) ?? null;
   function press(r: RepoIssues, i: OpenIssue, pinned: boolean) {
-    follow = `${r.key}#${i.number}`;
+    follow = pinKey(r, i.number, i.legacy === true);
     onpin?.(r.key, pinReq(r, i, pinned));
   }
   // The pin's notice, in the panel: Retry and Close lead back to the issue's star (or the panel).
@@ -254,6 +303,11 @@
   {@const tags = agentTags(i, cards)}
   {@const closed = out && i.state === 'closed'}
   {@const title = clean(i.title)}
+  {@const sk = startKey(r.key, i.number)}
+  <!-- A new start only on a listed issue with no agent seen; what came of one stays under its row while the row is listed. -->
+  {@const folders = st && !out && judged(i) && tags.length === 0 ? startFolders(r.key, projects) : []}
+  {@const sp = i.legacy === true ? undefined : st?.phase(sk)}
+  {@const startShown = (folders.length > 0 && starting === sk) || sp !== undefined}
   <li class="it" class:closed>
     {#if href}
       <a class="num" {href} target="_blank" rel="noopener noreferrer"
@@ -269,7 +323,7 @@
         type="button"
         class="pin"
         class:on={i.pinned}
-        data-pin="{r.key}#{i.number}"
+        data-pin={pinKey(r, i.number, i.legacy === true)}
         aria-pressed={i.pinned}
         aria-label={pinLabel(i.number)}
         onclick={() => press(r, i, !i.pinned)}
@@ -292,8 +346,21 @@
         {#each i.labels as l, li (li)}<span class="lb">{clean(l)}</span>{/each}
         <!-- Nothing about agents on an issue the server did not judge. -->
         {#each tags as t (t.cardId)}{@render tag(t)}{:else}{#if judged(i)}<span class="free">{NO_AGENT_SEEN}</span>{/if}{/each}
+        {#if folders.length}
+          {' · '}
+          {#if sp?.phase === 'started'}
+            <span class="waits" class:maybe={sp.opened === 'maybe'}>{startWaitsTag(sp.terminal, sp.opened)}</span>
+          {:else}
+            <button type="button" class="go" data-start={sk} aria-expanded={startShown} aria-controls={startShown ? `${id}-start-${i.number}-${r.key}` : undefined} onclick={() => toggleStart(sk)}
+              >{START_LINK}<span class="visually-hidden">{` on issue #${i.number}`}</span></button
+            >
+          {/if}
+        {/if}
       {/if}
     </span>
+    {#if st && startShown}
+      <IssueStart id="{id}-start-{i.number}-{r.key}" {st} repo={r} number={i.number} {folders} offer={folders.length > 0} onclose={() => closeStart(sk)} />
+    {/if}
   </li>
 {/snippet}
 
@@ -334,6 +401,16 @@
       <button type="button" class="retry" onclick={() => void is.refresh()}>Try again</button>
     </p>
   {/if}
+
+  {#each unlisted as [sk, p] (sk)}
+    <!-- A start that is out is said too (its answer comes here), with nothing to close until then. -->
+    <p class="msg startline" class:warn={(p.phase !== 'started' && p.phase !== 'sending') || (p.phase === 'started' && p.differs)} role="status">
+      <span class="said">{startName(sk)}: {phaseLine(p)}</span>{#if p.phase === 'copy' || p.phase === 'started'}{' '}<code class="cmd">{p.command}</code>{/if}
+      {#if p.phase !== 'sending'}
+        <button type="button" class="retry" onclick={() => st?.dismiss(sk)}>Close<span class="visually-hidden">{` the start of ${startName(sk)}`}</span></button>
+      {/if}
+    </p>
+  {/each}
 
   <div class="body">
     {#if milestoneRow}
@@ -393,7 +470,7 @@
               <h4 class="msh">{PINNED_HEADING}</h4>
               <ul>
                 {#each pinnedRows as i (i.number)}{@render row(s.repo, i, false)}{/each}
-                {#each outside as i (`o${i.number}`)}{@render row(s.repo, i, true)}{/each}
+                {#each outside as i (`${i.legacy ? 'l' : 'o'}${i.number}`)}{@render row(s.repo, i, true)}{/each}
               </ul>
             </div>
           {/if}
@@ -508,6 +585,22 @@
     border-bottom: 1px solid var(--failing-line);
     background: rgb(236 124 124 / 8%);
     color: var(--state-failing);
+  }
+  /* A start's result whose row left the list: one line at the top, until closed. */
+  .startline {
+    border-bottom: 1px solid var(--border);
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
+  /* The folder in it is shown exactly (exact()), every space kept, as the Leftovers sheet shows paths. */
+  .startline .said {
+    white-space: pre-wrap;
+  }
+  .startline .cmd {
+    font-family: var(--font-ui);
+    font-size: var(--text-xs);
+    font-variant-ligatures: none;
+    user-select: all;
   }
   .retry {
     margin-left: 6px;
@@ -796,6 +889,35 @@
   }
   .unpin:hover {
     color: var(--fg);
+  }
+  /* The start of an agent: a text link like unpin, and where its line waits after a start. */
+  .go {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    color: var(--fg-body);
+    font-size: var(--text-xs);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .go:hover {
+    color: var(--fg);
+  }
+  .go[aria-expanded='true'] {
+    color: var(--amber);
+  }
+  .waits.maybe {
+    border-color: var(--amber-line);
+    color: var(--amber);
+  }
+  .waits {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    border: 1px solid var(--working-edge);
+    color: var(--state-working);
+    font-size: var(--text-xs);
+    white-space: nowrap;
   }
   .more {
     display: inline-flex;

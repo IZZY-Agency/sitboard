@@ -182,6 +182,11 @@ func (p *Provider) Lookup(ctx context.Context, host, path string, iids []int, br
 // GitLab has that address.
 func apiPath(web, sub string) (string, bool) {
 	if sub == "" {
+		// Accepted limit (#188 final check: 2): with a login for a GitLab at
+		// the root of an address, a clone of another GitLab served under a
+		// subfolder of that address is asked about at the root. When the root
+		// has a project at the same full path, it passes the address check,
+		// and the root's merge requests are read as the clone's.
 		return web, true
 	}
 	p, ok := strings.CutPrefix(web, sub+"/")

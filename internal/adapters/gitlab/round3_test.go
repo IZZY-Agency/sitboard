@@ -68,7 +68,7 @@ func TestAStalledStartBlocksNoBoardRead(t *testing.T) {
 		if free = p.mu.TryLock(); free {
 			p.mu.Unlock()
 			_ = s.Failing(selfHosted)
-			_ = s.Subfolder(selfHosted)
+			_, _ = s.Subfolder(selfHosted)
 		}
 	}
 	if _, err := p.Lookup(context.Background(), selfHosted, project, []int{101}, nil); err != nil {
@@ -161,14 +161,14 @@ func TestAnotherAccountOnTheHostIsANewLogin(t *testing.T) {
 	part := issuesProject(selfHosted+"/"+project, 1, issueNode(1, "Sample issue"))
 	f.graphql = ok(issuesAnswer(part))
 	repos := []model.ForgeRepo{glRepo(selfHosted, project)}
-	if got, err := p.OpenIssues(context.Background(), repos); err != nil || len(got) != 1 {
+	if got, err := p.OpenIssues(context.Background(), repos, nil); err != nil || len(got) != 1 {
 		t.Fatalf("setup: %+v, %v", got, err)
 	}
 	p.mu.Lock()
 	p.cache[selfHosted+"\x00old"] = cached{}
 	p.mu.Unlock()
 	f.graphql = ok(issuesAnswerAs(`{"webUrl":"https://`+selfHosted+`/other-user"}`, part))
-	got, err := p.OpenIssues(context.Background(), repos)
+	got, err := p.OpenIssues(context.Background(), repos, nil)
 	if !errors.Is(err, source.ErrLoginChanged) || len(got) != 0 {
 		t.Fatalf("another account's answer: %+v, %v; want none and a changed login", got, err)
 	}

@@ -25,7 +25,7 @@ const (
 // mrFields are the fields read for each merge request. The address is built
 // from the host, the path and the number; webUrl is read only to confirm a
 // web port (toMR), never shown.
-const mrFields = `iid title sourceBranch sourceProjectId projectId state draft createdAt closedAt mergedAt webUrl headPipeline{status}`
+const mrFields = `iid title sourceBranch targetBranch sourceProjectId projectId state draft createdAt closedAt mergedAt webUrl headPipeline{status}`
 
 // approvalFields are asked only of an instance that has them: Community
 // Edition has no approvalsLeft or approvalsRequired and refuses the whole
@@ -42,7 +42,7 @@ func buildQuery(iids []int, nBranches int, approvals bool) string {
 	for i := range nBranches {
 		fmt.Fprintf(&q, ",$b%d:String!", i)
 	}
-	q.WriteString("){project(fullPath:$path){")
+	q.WriteString("){project(fullPath:$path){repository{rootRef} ")
 	if len(iids) > 0 {
 		q.WriteString("m:mergeRequests(iids:[")
 		for i, n := range iids {
@@ -77,6 +77,7 @@ type glMR struct {
 	IID               string  `json:"iid"`
 	Title             string  `json:"title"`
 	SourceBranch      string  `json:"sourceBranch"`
+	TargetBranch      string  `json:"targetBranch"`
 	SourceProjectID   *int    `json:"sourceProjectId"`
 	ProjectID         int     `json:"projectId"`
 	State             string  `json:"state"`
@@ -104,6 +105,9 @@ type answer struct {
 	} `json:"errors"`
 	Data *struct {
 		Project *struct {
+			Repository *struct {
+				RootRef *string `json:"rootRef"`
+			} `json:"repository"`
 			M *conn `json:"m"`
 			B *conn `json:"b"`
 		} `json:"project"`
@@ -230,6 +234,10 @@ func parseAnswer(out []byte, w where, q shape) (parsed, error) {
 	}
 	seen := map[int]bool{}
 	var res parsed
+	root := "" // the default branch; none when GitLab did not give it
+	if pr.Repository != nil && pr.Repository.RootRef != nil {
+		root = *pr.Repository.RootRef
+	}
 	add := func(g *glMR, conn string, i int) {
 		if g == nil {
 			return
@@ -253,6 +261,7 @@ func parseAnswer(out []byte, w where, q shape) (parsed, error) {
 			return
 		}
 		mr.FromFork = fork
+		mr.TargetDefault = root != "" && mr.TargetBranch == root
 		if noChecks[node{conn, i}] {
 			mr.Checks = model.ChecksUnknown
 		}
@@ -324,7 +333,7 @@ func toMR(g *glMR, w where, approvals bool) (MergeRequest, verdict) {
 	}
 	mr := MergeRequest{
 		Host: w.site, Path: w.web, IID: iid, Title: g.Title, URL: url,
-		SourceBranch: g.SourceBranch, State: state, Draft: g.Draft, OpenedAt: parseTime(g.CreatedAt),
+		SourceBranch: g.SourceBranch, TargetBranch: g.TargetBranch, State: state, Draft: g.Draft, OpenedAt: parseTime(g.CreatedAt),
 		Checks:   mapPipeline(pipelineStatus(g), g.HeadPipeline != nil),
 		Approval: ApprovalUnknown,
 	}

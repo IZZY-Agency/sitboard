@@ -9,12 +9,13 @@ import (
 	"github.com/IZZY-Agency/sitboard/internal/state"
 )
 
-// Pinned issues asked of the forge (0.6.0 stream 3b, #31): a look asks each
-// repository's pinned numbers in the same call as its listed issues
-// (source.IssueLister's pinned). What the forge answers fills the pinned
-// rows outside the listed 30 (pinnedRowsLocked) and goes to the state file
-// (state.Store.ReportPins): open clears a closed mark, closed marks the pin
-// closed (kept 7 days), gone drops it.
+// Pinned issues asked of the forge (0.6.0 stream 3b, #31; GitLab #182): a
+// look asks each repository's pinned numbers in the same call as its listed
+// issues (source.IssueLister's pinned). What the forge answers fills the
+// pinned rows outside the listed 30 (pinnedRowsLocked). A GitHub answer also
+// goes to the state file (state.Store.ReportPins): open clears a closed
+// mark, closed marks the pin closed (kept 7 days), gone drops it. A GitLab
+// answer never does: a GitLab pin goes only when the owner unpins it.
 //
 // A report counts only for an answer the board applies (its generation and
 // its repository's denial counter unchanged: applyIssueAnswersLocked), and
@@ -30,15 +31,18 @@ type pinReports = map[string]state.PinReport
 type pinLook struct {
 	asked  map[model.ForgeRepo][]int // by the repository as asked: its pinned numbers, most recently pinned first
 	serial uint64                    // b.pinSerial as it began
+	// send is asked as the lister gets it: each repository's numbers with
+	// the GitLab mount they were chosen under (r1 F4).
+	send map[model.ForgeRepo]model.PinsAsk
 }
 
-// pinsToAskLocked is the pins of each GitHub repository of ask (matched by
-// issueKey), most recently pinned first, at most model.MaxPinsAsked each.
-// GitLab pins are not asked (#182): one outside the listed 30 keeps its
-// number and link, and only a listed row says anything about it. Callers
-// hold b.mu.
+// pinsToAskLocked is the pins of each repository of ask (matched by
+// pinRepoLocked: a GitLab pin under another mount than its host's now is
+// not asked), most recently pinned first, at most model.MaxPinsAsked each.
+// GitLab's lister asks them only over a verified route, as many as fit a
+// call (#182). Callers hold b.mu.
 func (b *Board) pinsToAskLocked(ask []model.ForgeRepo) pinLook {
-	look := pinLook{asked: map[model.ForgeRepo][]int{}, serial: b.pinSerial}
+	look := pinLook{asked: map[model.ForgeRepo][]int{}, serial: b.pinSerial, send: map[model.ForgeRepo]model.PinsAsk{}}
 	if b.opts.State == nil {
 		return look
 	}
@@ -46,21 +50,16 @@ func (b *Board) pinsToAskLocked(ask []model.ForgeRepo) pinLook {
 		n  int
 		at time.Time
 	}
-	byRepo := map[model.ForgeRepo][]pinAt{}
+	byRepo := map[pinRepo][]pinAt{}
 	for key, at := range b.opts.State.Pins() {
-		forge, host, path, n, ok := state.ParsePinKey(key)
-		if !ok {
-			continue
+		if pr, n, ok := pinRepoOfKey(key); ok {
+			byRepo[pr] = append(byRepo[pr], pinAt{n, at})
 		}
-		k := model.ForgeRepo{Forge: model.Forge(forge), Host: host, Path: path}
-		byRepo[k] = append(byRepo[k], pinAt{n, at})
 	}
 	for _, r := range ask {
-		if r.Forge != model.ForgeGitHub {
-			continue
-		}
-		pins := byRepo[b.issueKey(r)]
-		if len(pins) == 0 {
+		pr, ok := b.pinRepoLocked(r)
+		pins := byRepo[pr]
+		if !ok || len(pins) == 0 {
 			continue
 		}
 		slices.SortFunc(pins, func(x, y pinAt) int { return cmp.Or(y.at.Compare(x.at), cmp.Compare(x.n, y.n)) })
@@ -69,6 +68,11 @@ func (b *Board) pinsToAskLocked(ask []model.ForgeRepo) pinLook {
 			ns[i] = p.n
 		}
 		look.asked[r] = model.PinsToAsk(ns)
+		ask := model.PinsAsk{Numbers: look.asked[r]}
+		if r.Forge == model.ForgeGitLab {
+			_, ask.Mount, _ = state.SplitGitLabPinHost(pr.host)
+		}
+		look.send[r] = ask
 	}
 	return look
 }

@@ -59,18 +59,52 @@ type Board interface {
 	SetGrouping(projectID string, mode contract.GroupingMode) error
 	// SetIssuePin pins (pinned true) or unpins issue number of repo, a
 	// repository the board asks issues about (as Issues names it: forge,
-	// host and repo path). Setting what is set already changes nothing.
-	// ErrUnknownRepo when the board asks no issues of repo, ErrBadIssue for a
-	// number outside 1..2^31-1, ErrTooManyPins for a new pin past the cap;
-	// any other error means the state file could not be written and nothing
-	// changed.
-	SetIssuePin(repo model.ForgeRepo, number int, pinned bool) error
+	// host and repo path), whose list was served with key (RepoIssues.Key).
+	// legacy names the pin sitboard 0.6.0 saved for number (the row with
+	// OpenIssue.Legacy) and only that one: it can only be unpinned (legacy
+	// with pinned is ErrBadIssue); without legacy the press is about the
+	// issue's own pin, never a 0.6.0 one. Setting what is set already
+	// changes nothing. ErrUnknownRepo when the board asks no issues of repo,
+	// ErrStaleIssues when repo's key is not key now (on GitLab the mount
+	// changed since), ErrBadIssue for a number outside 1..2^31-1,
+	// ErrTooManyPins for a new pin past the cap; any other error means the
+	// state file could not be written and nothing changed.
+	SetIssuePin(repo model.ForgeRepo, number int, pinned bool, key string, legacy bool) error
 
 	// JumpTarget resolves a card to where its jump goes: its tmux pane or
 	// its agterm session. ok is false when the card is unknown or has
 	// neither (no tmux pane, no agterm session in the current tree).
 	JumpTarget(cardID string) (target model.FocusTarget, ok bool)
+
+	// StartFolder resolves the folder an agent on issue number of repo
+	// starts in: the absolute folder of project projectID, which must be on
+	// the board and a checkout of repo, for an issue the board lists for repo
+	// with no agent seen on it. ErrBadIssue for a number outside
+	// 1..2^31-1, ErrUnknownRepo when the board asks no issues of repo,
+	// ErrStaleIssues when listKey is not the key the issue list serves for
+	// repo now (on GitLab its mount changed), ErrUnknownIssue when the issue
+	// is not listed, ErrAgentSeen when an
+	// agent is seen on it, ErrUnknownProject when the project is not on the
+	// board, ErrNotCheckout when it is a checkout of another repository.
+	StartFolder(repo model.ForgeRepo, key string, number int, projectID string) (string, error)
+	// StartCheckout asks git about folder again, now, just before a terminal
+	// opens on it: it must still be a main checkout with folder as its root
+	// whose origin names repo. ErrNotCheckout otherwise, or when git gives
+	// no answer.
+	StartCheckout(ctx context.Context, repo model.ForgeRepo, folder string) error
+	// StartTmux returns the socket of the tmux server a start opens a window
+	// on: the server of the card in tmux that was active last; "" when no
+	// card is in tmux.
+	StartTmux() string
 }
+
+// Errors StartFolder returns, besides ErrBadIssue, ErrUnknownRepo and
+// ErrUnknownProject.
+var (
+	ErrUnknownIssue = errors.New("app: the issue is not listed")
+	ErrAgentSeen    = errors.New("app: an agent is seen on the issue")
+	ErrNotCheckout  = errors.New("app: the project is not a checkout of that repository")
+)
 
 // Errors ForgetGrouping and SetGrouping return for a request they refuse.
 var (
@@ -84,6 +118,7 @@ var (
 	ErrUnknownRepo = errors.New("app: the board asks no issues of that repository")
 	ErrBadIssue    = errors.New("app: not an issue number")
 	ErrTooManyPins = errors.New("app: too many issues are pinned")
+	ErrStaleIssues = errors.New("app: the issue list changed")
 )
 
 // ErrCatchupStale: MarkCatchupRead was given a list that is not current (one

@@ -133,7 +133,7 @@ type partlyChecked struct {
 	err error
 }
 
-func (p *partlyChecked) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (p *partlyChecked) OpenIssues(_ context.Context, repos []model.ForgeRepo, _ map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []model.RepoIssues

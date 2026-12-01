@@ -53,16 +53,17 @@ func (s *Source) Host(ctx context.Context, host string) error {
 }
 
 // Subfolder is glab's subfolder setting for host (its web port, if any, set
-// aside), "" for none or when its login check is not current. It makes no
-// call: the check that Host runs read it.
-func (s *Source) Subfolder(host string) string {
+// aside), "" for none; current is false when its login check is not current
+// or not a yes (then sub is ""). It makes no call: the check that Host runs
+// read it.
+func (s *Source) Subfolder(host string) (sub string, current bool) {
 	s.p.mu.Lock()
 	defer s.p.mu.Unlock()
 	h, current := s.p.answerLocked(model.GitLabHostname(host), knownFor)
 	if !current || !h.known {
-		return ""
+		return "", false
 	}
-	return h.subfolder
+	return h.subfolder, true
 }
 
 // Failing is the page's line for the last failed call about host, "" when
@@ -111,6 +112,7 @@ func pullRequest(mr MergeRequest) (model.PullRequest, bool) {
 	}
 	return model.PullRequest{
 		Repo: repo, Number: mr.IID, Title: mr.Title, URL: url, HeadBranch: mr.SourceBranch,
+		BaseBranch: mr.TargetBranch, BaseIsDefault: mr.TargetDefault,
 		State: mr.State, Draft: mr.Draft, Checks: mr.Checks, Review: reviewOf(mr.Approval),
 		ClosingIssues: issues, OpenedAt: mr.OpenedAt, ClosedAt: mr.ClosedAt,
 	}, true
@@ -129,4 +131,29 @@ func reviewOf(a Approval) model.Review {
 		return model.ReviewRequired
 	}
 	return model.ReviewNone
+}
+
+// Evidence is Provider.Evidence as Leftovers takes it (source.PREvidence):
+// the merge requests into repo from each of branches, as pull requests, and
+// which branches may have more or are still a base. repo is on GitLab; any
+// other is an error.
+func (s *Source) Evidence(ctx context.Context, repo model.ForgeRepo, branches []string) (model.PREvidence, error) {
+	if repo.Forge != model.ForgeGitLab || !repo.Valid() {
+		return model.PREvidence{}, errOtherForge
+	}
+	ev, err := s.p.Evidence(ctx, repo.Host, repo.Path, branches)
+	if err != nil {
+		return model.PREvidence{}, err
+	}
+	out := model.PREvidence{Incomplete: ev.Incomplete, Bases: ev.Bases, RemoteWithheld: ev.Fork}
+	for _, e := range ev.MRs {
+		pr, ok := pullRequest(e.MergeRequest)
+		if !ok {
+			out.Incomplete[e.SourceBranch] = true
+			continue
+		}
+		pr.HeadOID, pr.HeadRefOID = e.HeadOID, e.HeadRefOID
+		out.PRs = append(out.PRs, pr)
+	}
+	return out, nil
 }

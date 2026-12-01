@@ -54,6 +54,19 @@ describe('readIssues', () => {
     expect(l!.asOf).toBe('2026-11-17T10:00:00Z');
   });
 
+  it('keeps a 0.6.0 pinned row whose number is listed, each pinned row once by number and kind', () => {
+    const l = readIssues({
+      state: 'ready',
+      repos: [
+        {
+          forge: 'gitlab', host: HOST, repo: GL, state: 'ok', open: 2, issues: [{ number: 1 }, { number: 2 }],
+          pinned: [{ number: 1, legacy: true }, { number: 1 }, { number: 1, legacy: true }, { number: 3, legacy: true }, { number: 3 }, { number: 4, legacy: 'yes' }],
+        },
+      ],
+    });
+    expect(l!.repos[0].pinned.map((i) => [i.number, i.legacy === true])).toEqual([[1, true], [3, true], [3, false], [4, false]]);
+  });
+
   it('counts at least the listed issues as open', () => {
     const l = readIssues({ state: 'ready', repos: [{ forge: 'github', repo: REPO, state: 'ok', open: 0, issues: [{ number: 1 }, { number: 2 }] }] });
     expect(l!.repos[0].open).toBe(2);

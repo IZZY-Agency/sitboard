@@ -93,6 +93,23 @@ func TestAGateDecidesWhetherTheProcessStarts(t *testing.T) {
 	}
 }
 
+// L11: a process that could not be started says so (ErrNotStarted), with
+// why; one that started and then failed, or was killed, does not.
+func TestNotStartedIsTold(t *testing.T) {
+	run := Exec(5 * time.Second)
+	_, err := run(context.Background(), filepath.Join(t.TempDir(), "no-such-tool"))
+	if !errors.Is(err, ErrNotStarted) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("not started: %v", err)
+	}
+	for _, args := range [][]string{{"-c", "exit 3"}, {"-c", "kill -9 $$"}} {
+		_, err := run(context.Background(), "/bin/sh", args...)
+		var ee *ExitError
+		if errors.Is(err, ErrNotStarted) || !errors.As(err, &ee) {
+			t.Fatalf("%q: %v; want an exit, started", args, err)
+		}
+	}
+}
+
 // The gate holds only the start: start returns while the process still runs,
 // so a gate holding a lock never holds it for the run. The process here
 // waits for a file the gate writes after start returns; were the wait under
@@ -109,5 +126,21 @@ func TestAGateHoldsOnlyTheStart(t *testing.T) {
 	out, err := Exec(20*time.Second)(ctx, "sh", "-c", `while [ ! -e "$1" ]; do sleep 0.01; done; echo done`, "sh", go_)
 	if err != nil || string(out) != "done\n" {
 		t.Fatalf("%q %v", out, err)
+	}
+}
+
+// A process started under WithStdin reads that body as its standard input;
+// one started without reads nothing.
+func TestStdinReachesTheProcess(t *testing.T) {
+	ctx := context.Background()
+	body := `{"query":"sample"}`
+	if out, err := Exec(5*time.Second)(WithStdin(ctx, []byte(body)), "sh", "-c", "cat"); err != nil || string(out) != body {
+		t.Fatalf("with stdin: %q %v", out, err)
+	}
+	if out, err := Clean(5*time.Second, "/", []string{"PATH=/usr/bin:/bin"})(WithStdin(ctx, []byte(body)), "sh", "-c", "cat"); err != nil || string(out) != body {
+		t.Fatalf("Clean with stdin: %q %v", out, err)
+	}
+	if out, err := Exec(5*time.Second)(ctx, "sh", "-c", "cat"); err != nil || len(out) != 0 {
+		t.Fatalf("without: %q %v", out, err)
 	}
 }

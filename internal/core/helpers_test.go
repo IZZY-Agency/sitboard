@@ -109,6 +109,10 @@ type fakePRs struct {
 	gate  func() // when set, runs in every Lookup before it answers
 	// incomplete: heads Evidence says may have more pull requests
 	incomplete map[string]bool
+	withheld   bool                  // Evidence says no branch on the forge is known to be free (RemoteWithheld)
+	evErr      error                 // when set, every Evidence call fails with it (Lookup does not)
+	evGate     func()                // when set, runs in every Evidence call before it answers, outside f.mu
+	evCtx      func(context.Context) // when set, gets every Evidence call's context, outside f.mu
 }
 
 func (f *fakePRs) Probe(context.Context) source.Status {
@@ -117,12 +121,24 @@ func (f *fakePRs) Probe(context.Context) source.Status {
 
 // Evidence answers from the same pull requests, by head branch, and fails
 // with err like Lookup. incomplete marks heads as maybe missing some.
-func (f *fakePRs) Evidence(_ context.Context, repo model.ForgeRepo, branches []string) (model.PREvidence, error) {
+func (f *fakePRs) Evidence(ctx context.Context, repo model.ForgeRepo, branches []string) (model.PREvidence, error) {
+	f.mu.Lock()
+	gate, onCtx := f.evGate, f.evCtx
+	f.mu.Unlock()
+	if gate != nil {
+		gate()
+	}
+	if onCtx != nil {
+		onCtx(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, lookupCall{repo: repo.Key(), branches: branches, evidence: true})
 	if f.err != nil {
 		return model.PREvidence{}, f.err
+	}
+	if f.evErr != nil {
+		return model.PREvidence{}, f.evErr
 	}
 	var prs []model.PullRequest
 	for _, pr := range f.prs {
@@ -130,7 +146,7 @@ func (f *fakePRs) Evidence(_ context.Context, repo model.ForgeRepo, branches []s
 			prs = append(prs, pr)
 		}
 	}
-	return model.PREvidence{PRs: prs, Incomplete: f.incomplete}, nil
+	return model.PREvidence{PRs: prs, Incomplete: f.incomplete, RemoteWithheld: f.withheld}, nil
 }
 
 func (f *fakePRs) Lookup(_ context.Context, repo model.ForgeRepo, numbers []int, branches []string) ([]model.PullRequest, error) {

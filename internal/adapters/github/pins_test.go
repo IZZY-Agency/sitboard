@@ -34,7 +34,7 @@ func TestOpenIssuesReadsGitHubsRealPinnedAnswer(t *testing.T) {
 	p := newTestProvider(f, &clock{t: issuesAt})
 	a, b := model.GitHubRepo("sample-org/alpha"), model.GitHubRepo("sample-org/beta")
 	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{a, b},
-		map[model.ForgeRepo][]int{a: {301, 302, 303, 99999999, 0, -4, 1 << 31, 301}, model.GitHubRepo("sample-org/elsewhere"): {5}})
+		pinsOf(map[model.ForgeRepo][]int{a: {301, 302, 303, 99999999, 0, -4, 1 << 31, 301}, model.GitHubRepo("sample-org/elsewhere"): {5}}))
 	if err != nil || len(got) != 2 || f.apiCalls() != 1 {
 		t.Fatalf("%+v %v, %d calls", got, err, f.apiCalls())
 	}
@@ -79,7 +79,7 @@ func TestAPinsOwnErrorLeavesOnlyItUnanswered(t *testing.T) {
 	}}
 	p := newTestProvider(f, &clock{t: issuesAt})
 	a := model.GitHubRepo("sample-org/alpha")
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{a}, map[model.ForgeRepo][]int{a: {5, 6, 7, 8, 10, 11}})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{a}, pinsOf(map[model.ForgeRepo][]int{a: {5, 6, 7, 8, 10, 11}}))
 	if err != nil || len(got) != 1 || got[0].State != model.RepoIssuesOK || len(got[0].List) != 1 {
 		t.Fatalf("the repository's answer stands: %+v %v", got, err)
 	}
@@ -112,7 +112,7 @@ func TestAMalformedPinLeavesTheListStanding(t *testing.T) {
 	f := &fakeGh{reply: func([]string) ([]byte, error) { return []byte(answer), nil }}
 	p := newTestProvider(f, &clock{t: issuesAt})
 	a, b := model.GitHubRepo("sample-org/alpha"), model.GitHubRepo("sample-org/beta")
-	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{a, b}, map[model.ForgeRepo][]int{a: {5, 6, 7}})
+	got, err := p.OpenIssues(context.Background(), []model.ForgeRepo{a, b}, pinsOf(map[model.ForgeRepo][]int{a: {5, 6, 7}}))
 	if err != nil || len(got) != 2 {
 		t.Fatalf("the call's answer stands: %+v %v", got, err)
 	}
@@ -142,7 +142,7 @@ func TestOnlyAPinsOwnNotFoundIsGone(t *testing.T) {
 	for _, r := range repos {
 		pinned[r] = []int{5}
 	}
-	got, err := p.OpenIssues(context.Background(), repos, pinned)
+	got, err := p.OpenIssues(context.Background(), repos, pinsOf(pinned))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,4 +186,14 @@ func TestNoPinIsGoneOnADoubtfulAnswer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// pinsOf is numbers, each repository's pinned numbers, as the board gives
+// them (GitHub has no mount).
+func pinsOf(numbers map[model.ForgeRepo][]int) map[model.ForgeRepo]model.PinsAsk {
+	out := map[model.ForgeRepo]model.PinsAsk{}
+	for r, ns := range numbers {
+		out[r] = model.PinsAsk{Numbers: ns}
+	}
+	return out
 }

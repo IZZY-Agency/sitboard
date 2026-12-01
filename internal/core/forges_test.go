@@ -47,6 +47,7 @@ type fakeGitLab struct {
 	quit       chan string              // when set, gets the host of each Host call whose caller gave up
 	holds      map[string]chan struct{} // host → what its Host calls wait for, besides block
 	subs       map[string]string        // host → glab's subfolder setting (Subfolder)
+	noMount    map[string]bool          // hosts whose Subfolder is not current
 	// partial, when set, makes every Lookup answer only the pull requests not
 	// named in it, with it as the error (as gitlab.Source does).
 	partial *source.PartialLookup
@@ -125,11 +126,15 @@ func (f *fakeGitLab) Lookup(ctx context.Context, repo model.ForgeRepo, numbers [
 	return prs, err
 }
 
-// Subfolder is subs[host]: no call, as gitlab.Source.
-func (f *fakeGitLab) Subfolder(host string) string {
+// Subfolder is subs[host]: no call, as gitlab.Source; not current for a
+// host in noMount.
+func (f *fakeGitLab) Subfolder(host string) (string, bool) {
 	f.hmu.Lock()
 	defer f.hmu.Unlock()
-	return f.subs[host]
+	if f.noMount[host] {
+		return "", false
+	}
+	return f.subs[host], true
 }
 
 func (f *fakeGitLab) setHost(host string, err error) {

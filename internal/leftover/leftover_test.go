@@ -274,6 +274,13 @@ func TestLabCases(t *testing.T) {
 	if items["ignored"].Ignored != 2 || items["squash"].Ignored != 0 {
 		t.Errorf("ignored counts: %d and %d", items["ignored"].Ignored, items["squash"].Ignored)
 	}
+	// AtHead: the tip is the merged head itself; behind's is one of its
+	// commits before it, and a branch only on GitHub has no tip here.
+	for b, want := range map[string]bool{"mergec": true, "squash": true, "rebase": true, "ignored": true, "waiting": true, "behind": false, "remote:ghonly": false} {
+		if it := items[b]; it.AtHead != want {
+			t.Errorf("%s: AtHead %v, want %v", b, it.AtHead, want)
+		}
+	}
 	if it := items["waiting"]; it.Worktree != l.wt("waiting") || !it.Waiting {
 		t.Errorf("waiting: %+v", it)
 	}

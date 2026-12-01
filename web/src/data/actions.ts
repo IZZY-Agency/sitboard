@@ -1,8 +1,8 @@
 // The page's actions: jump to the card's terminal, mark it seen, forget a
 // project's grouping, set a folder's grouping, and pin an issue. The page
 // sends a card or project id (and a mode), or for a pin the issue's forge,
-// host, repository and number as the list served them; the server resolves
-// everything else.
+// host, repository, the list's key and number as the list served them; the
+// server resolves everything else.
 
 import { Paths, type GroupingMode, type IssuePinRequest } from '../contract.gen';
 
@@ -57,12 +57,14 @@ export function createActions(fetchFn: typeof fetch): Actions {
     if (path === Paths.issuePin) {
       // The route's answers: 400 a request it cannot use (bad issue number or
       // repository), 404 a repository the board does not ask about, 409 too
-      // many pins, 500 a state file it could not write.
+      // many pins or a list that changed since (its key is not the
+      // repository's now), 500 a state file it could not write.
       if (res.status === 400) return { ok: false, kind: 'failed', message: 'sitboard did not accept this issue', final: true };
       if (res.status === 404) return { ok: false, kind: 'failed', message: 'its repository is no longer on the board', final: true };
       if (res.status === 409) {
         const why = await res.text().catch(() => '');
         if (why.includes('too many')) return { ok: false, kind: 'failed', message: 'too many issues are pinned already', final: true };
+        if (why.includes('list changed')) return { ok: false, kind: 'failed', message: 'the issue list changed: press it again on the new list', final: true };
         return { ok: false, kind: 'failed', message: 'sitboard refused it', final: true };
       }
       if (res.status === 500) return { ok: false, kind: 'failed', message: 'sitboard could not save it' };
@@ -82,6 +84,6 @@ export function createActions(fetchFn: typeof fetch): Actions {
     forgetGrouping: (projectId) => post(Paths.forgetGrouping, { projectId }),
     setGrouping: (projectId, mode) => post(Paths.groupingSetting, { projectId, mode }),
     pinIssue: (req) =>
-      post(Paths.issuePin, { forge: req.forge, host: req.host, repo: req.repo, number: req.number, pinned: req.pinned } satisfies IssuePinRequest),
+      post(Paths.issuePin, { forge: req.forge, host: req.host, repo: req.repo, key: req.key, number: req.number, pinned: req.pinned, legacy: req.legacy } satisfies IssuePinRequest),
   };
 }

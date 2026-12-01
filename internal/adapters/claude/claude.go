@@ -90,12 +90,16 @@ func New(opts Options) source.Watcher {
 		now = time.Now
 	}
 	return &adapter{
-		opts: opts, root: filepath.Join(opts.Home, ".claude"), now: now,
+		opts: opts, root: DataDir(opts.Home), now: now,
 		starts: defaultStarts(), proc: readProcFacts, tty: defaultTTY(),
 		tick: 3 * time.Second, liveTick: 10 * time.Second, debounce: 100 * time.Millisecond,
 		prober: procProber, prices: newPrices(filepath.Join(opts.Home, ".claude.json")),
 	}
 }
+
+// DataDir is Claude Code's data folder under the home folder home: the one
+// the watcher reads.
+func DataDir(home string) string { return filepath.Join(home, ".claude") }
 
 func (a *adapter) Kind() source.Kind { return source.KindClaude }
 

@@ -81,6 +81,7 @@ export function snapshot(cards: Card[], projects: Project[], over: Partial<Snaps
     leftovers: { items: 0, held: 0, partial: false },
     spend: { days: [], pending: false },
     gitlabHosts: [],
+    gitlabGenerations: {},
     issues: { state: 'off', open: 0, rev: 0, noAgent: 0 },
     ...over,
   };

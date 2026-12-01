@@ -74,8 +74,13 @@ func TestPinThroughTheServer(t *testing.T) {
 			if l := getIssues(t, h); l.Unsaved != unsaved || len(l.Repos) != 1 || len(l.Repos[0].Pinned) != 0 || l.Repos[0].Pinned == nil {
 				t.Fatalf("before: %+v", l)
 			}
+			key := `,"key":"` + getIssues(t, h).Repos[0].Key + `"`
+			stale := `{"forge":"github","host":"github.com","repo":"Example-Org/example-repo","key":"example-org/example-repo@/old","number":45,"pinned":true}`
+			if w := call(t, h, http.MethodPost, contract.PathIssuePin, stale); w.Code != http.StatusConflict || strings.TrimSpace(w.Body.String()) != "the issue list changed" {
+				t.Fatalf("POST with a stale key: %d %s", w.Code, w.Body.String())
+			}
 			for _, n := range []int{45, 900} {
-				body := `{"forge":"github","host":"github.com","repo":"Example-Org/example-repo","number":` + itoa(n) + `,"pinned":true}`
+				body := `{"forge":"github","host":"github.com","repo":"Example-Org/example-repo"` + key + `,"number":` + itoa(n) + `,"pinned":true}`
 				if w := call(t, h, http.MethodPost, contract.PathIssuePin, body); w.Code != http.StatusNoContent {
 					t.Fatalf("POST pin %d: %d %s", n, w.Code, w.Body.String())
 				}
@@ -93,7 +98,7 @@ func TestPinThroughTheServer(t *testing.T) {
 				}
 			}
 			for _, n := range []int{45, 900} {
-				body := `{"forge":"github","host":"github.com","repo":"example-org/example-repo","number":` + itoa(n) + `,"pinned":false}`
+				body := `{"forge":"github","host":"github.com","repo":"example-org/example-repo"` + key + `,"number":` + itoa(n) + `,"pinned":false}`
 				if w := call(t, h, http.MethodPost, contract.PathIssuePin, body); w.Code != http.StatusNoContent {
 					t.Fatalf("POST unpin %d: %d", n, w.Code)
 				}

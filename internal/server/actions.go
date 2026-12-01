@@ -213,8 +213,9 @@ func groupingSetting(opts Options) http.HandlerFunc {
 }
 
 // issuePin pins or unpins an issue of a repository the board asks issues
-// about. The repository is matched against the board's own list; nothing
-// else in the body is read.
+// about. The repository is matched against the board's own list, and its
+// key against the key the board serves for it now; nothing else in the body
+// is read.
 func issuePin(opts Options) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !isJSON(w, r) {
@@ -237,12 +238,16 @@ func issuePin(opts Options) http.HandlerFunc {
 			http.Error(w, "bad issue number", http.StatusBadRequest)
 			return
 		}
-		if (req.Forge != contract.ForgeGitHub && req.Forge != contract.ForgeGitLab) || req.Host == "" || req.Repo == "" {
+		if req.Legacy && req.Pinned { // a 0.6.0 pin can only be unpinned
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if (req.Forge != contract.ForgeGitHub && req.Forge != contract.ForgeGitLab) || req.Host == "" || req.Repo == "" || req.Key == "" {
 			http.Error(w, "bad repository", http.StatusBadRequest)
 			return
 		}
 		repo := model.ForgeRepo{Forge: model.Forge(req.Forge), Host: req.Host, Path: req.Repo}
-		switch err := opts.Board.SetIssuePin(repo, req.Number, req.Pinned); {
+		switch err := opts.Board.SetIssuePin(repo, req.Number, req.Pinned, req.Key, req.Legacy); {
 		case err == nil:
 			w.WriteHeader(http.StatusNoContent)
 		case errors.Is(err, app.ErrUnknownRepo):
@@ -251,6 +256,8 @@ func issuePin(opts Options) http.HandlerFunc {
 			http.Error(w, "bad issue number", http.StatusBadRequest)
 		case errors.Is(err, app.ErrTooManyPins):
 			http.Error(w, "too many issues are pinned", http.StatusConflict)
+		case errors.Is(err, app.ErrStaleIssues):
+			http.Error(w, "the issue list changed", http.StatusConflict)
 		default:
 			log.Printf("server: issue pin: %v", err)
 			http.Error(w, "could not save the change", http.StatusInternalServerError)

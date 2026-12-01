@@ -457,7 +457,7 @@ func TestRevMovesOnlyWithLinksOfServedRows(t *testing.T) {
 	if listedRev == rev {
 		t.Fatal("rev did not move for a link on a listed row")
 	}
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 99, true); err != nil {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), 99, true); err != nil {
 		t.Fatal(err)
 	}
 	pinnedRev := e.board.Snapshot().Issues.Rev

@@ -2,23 +2,27 @@
   // Leftovers, opened from the status bar: a sheet over the bottom of
   // whatever view is open, listing merged work still on this machine. A
   // non-modal dialog like Catch-up: Escape, Close or a click outside closes
-  // it; Tab may leave it, which closes it. The list is for reading: sitboard
-  // removes nothing and offers no way to.
+  // it; Tab may leave it, which closes it. Nothing is deleted from here: a
+  // row offers lines to copy and run in a terminal (LeftoverLines).
   import { onMount, tick } from 'svelte';
   import { fade, fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import type { Leftover, LeftoverKind, LeftoverPart } from '../contract.gen';
-  import { heldLine, prHref, verdict, type LeftoversClient } from '../data/leftovers';
+  import { branchHref, forgeName, generationOf, heldLine, prHref, verdict, type LeftoversClient } from '../data/leftovers';
+  import { gitlabMount, prNumber } from '../data/derive';
   import { LeftoversState } from '../data/leftovers.svelte';
   import { clean, exact } from '../data/text';
   import { clock, since } from '../data/time';
   import { ms, VIEW_MS } from '../motion';
   import type { Refocus } from './About.svelte';
+  import LeftoverLines from './LeftoverLines.svelte';
 
   let {
     id,
     client,
     projects,
+    gitlabHosts = [],
+    gitlabGenerations = {},
     toggle,
     onclose,
     now = Date.now(),
@@ -27,12 +31,16 @@
     client: LeftoversClient;
     /** project id -> name, as the board shows it. */
     projects: ReadonlyMap<string, string>;
+    /** The snapshot's GitLab hosts: a merge request links only on one of them. */
+    gitlabHosts?: readonly string[];
+    /** The snapshot's gitlabGenerations: a GitLab row shows only from a list read under its site's. */
+    gitlabGenerations?: Record<string, string>;
     toggle: HTMLElement | undefined;
     onclose: (refocus: Refocus) => void;
     now?: number;
   } = $props();
 
-  const lo = new LeftoversState(() => client);
+  const lo = new LeftoversState(() => client, () => gitlabGenerations);
   let sheet = $state<HTMLElement>();
   let heading = $state<HTMLElement>();
 
@@ -79,8 +87,38 @@
     onclose('stay');
   }
 
+  // A GitLab host the snapshot no longer lists (its login went) takes its
+  // rows from the list kept, for good: the same host listed again after
+  // another login never brings back a row loaded before.
+  let listedHosts: readonly string[] = [];
+  $effect.pre(() => {
+    const hosts = gitlabHosts;
+    if (listedHosts.some((h) => !hosts.includes(h))) {
+      lo.forget((it) => it.pullRequest.forge !== 'gitlab' || gitlabMount(hosts, it.pullRequest.host) !== null);
+    }
+    listedHosts = hosts;
+  });
+
+  // A site's GitLab generation moved or went (its login went, even one back
+  // since): that site's rows kept go for good, and the list is loaded again.
+  // A site new to the snapshot changes nothing kept.
+  let seenGenerations: Record<string, string> = {};
+  $effect.pre(() => {
+    const g = gitlabGenerations;
+    if (Object.keys(seenGenerations).some((site) => generationOf(g, site) !== seenGenerations[site])) lo.revoked();
+    seenGenerations = g;
+  });
+
   const data = $derived(lo.data);
-  const items = $derived(data?.state === 'ready' ? data.items : []);
+  // A GitLab row whose host the latest snapshot no longer lists (its login
+  // went) leaves at once, before the next load.
+  const items = $derived(
+    data?.state === 'ready'
+      ? data.items.filter((it) => it.pullRequest.forge !== 'gitlab' || gitlabMount(gitlabHosts, it.pullRequest.host) !== null)
+      : [],
+  );
+  // A row left out here makes the list one that may be incomplete.
+  const partial = $derived(data?.state === 'ready' && (data.partial || items.length < data.items.length));
   const held = $derived(data?.state === 'ready' ? heldLine(data.held) : '');
   // When the list shown was made: the server's last look, not this load.
   const checked = $derived.by(() => {
@@ -89,11 +127,12 @@
     return `checked ${at}${lo.status === 'failed' ? ', could not refresh' : ''}`;
   });
 
-  const KIND: Record<LeftoverKind, string> = { session: 'session', worktree: 'worktree', branch: 'branch', remoteBranch: 'on GitHub' };
+  const KIND: Record<Exclude<LeftoverKind, 'remoteBranch'>, string> = { session: 'session', worktree: 'worktree', branch: 'branch' };
+  const kindText = (it: Leftover, k: LeftoverKind) => (k === 'remoteBranch' ? `on ${forgeName(it)}` : KIND[k]);
 
   // Paths and branch names are shown exactly (exact()): two different names
   // never look the same. A session's name is a label, cleaned like any other.
-  function partText(p: LeftoverPart): string {
+  function partText(it: Leftover, p: LeftoverPart): string {
     switch (p.kind) {
       case 'session': {
         const idle = since(p.idleSince, now);
@@ -104,7 +143,7 @@
       case 'branch':
         return exact(p.branch);
       default:
-        return `branch ${exact(p.branch)} still on GitHub`;
+        return `branch ${exact(p.branch)} still on ${forgeName(it)}`;
     }
   }
 
@@ -130,7 +169,7 @@
 >
   <div class="head">
     <h2 bind:this={heading} id="{id}-title" class="title" tabindex="-1">Leftovers</h2>
-    <span id="{id}-sub" class="sub">merged work still on this machine · sitboard removes nothing</span>
+    <span id="{id}-sub" class="sub">merged work still on this machine · nothing is deleted from this page</span>
     {#if checked}<span class="asof" class:stale={lo.status === 'failed'}>{checked}</span>{/if}
     <button type="button" class="close" onclick={() => onclose('button')}>Close<span class="key" aria-hidden="true">Esc</span></button>
   </div>
@@ -139,7 +178,7 @@
     <p class="msg warn" role="alert">This tab lost its key. Open the link sitboard printed in the terminal again.</p>
   {:else if lo.status === 'failed'}
     <p class="msg warn" role="alert">
-      {data ? `Could not load it again: ${lo.error}. This is the list as it was.` : `Could not load leftovers: ${lo.error}.`}
+      {data ? `Could not load it again: ${lo.error}. This is the list as it was, without its lines to copy until it loads again.` : `Could not load leftovers: ${lo.error}.`}
       <button type="button" class="retry" onclick={() => void lo.refresh()}>Try again</button>
     </p>
   {/if}
@@ -148,27 +187,27 @@
     {#if !data}
       {#if lo.status === 'loading'}<p class="msg">Loading…</p>{/if}
     {:else if data.state === 'off'}
-      <p class="msg">Leftovers need GitHub: only a merged pull request is evidence enough. They are off while GitHub is (with <span class="flag">--no-github</span>, or when gh is missing or signed out).</p>
+      <p class="msg">Leftovers need GitHub or GitLab: only a merged pull or merge request is evidence enough. They are off while both are (with <span class="flag">--no-github</span> and <span class="flag">--no-gitlab</span>, or when gh and glab are missing or signed out).</p>
     {:else if data.state === 'noGit'}
       <p class="msg">Leftovers need git, and sitboard cannot find it.</p>
     {:else if data.state === 'loading'}
       <p class="msg">sitboard is still looking. The first look runs a minute after it starts, then every ten minutes.</p>
     {:else}
       {#if items.length === 0}
-        <p class="msg">{held || data.partial ? 'Nothing to list.' : 'Nothing left over.'}</p>
+        <p class="msg">{held || partial ? 'Nothing to list.' : 'Nothing left over.'}</p>
       {/if}
       {#each items as it, row (key(it, row))}
-        {@const href = prHref(it)}
+        {@const href = prHref(it, gitlabHosts)}
         {@const ago = since(it.mergedAt, now)}
         <section class="pr" aria-labelledby="{id}-row{row}">
           <h3 class="pr-h" id="{id}-row{row}">
             <span class="proj u">{project(it)}</span>
             {#if href}
               <a class="num" {href} target="_blank" rel="noopener noreferrer"
-                >#{it.pullRequest.number}<span class="visually-hidden"> on GitHub, opens in a new tab</span></a
+                >{prNumber(it.pullRequest)}<span class="visually-hidden"> on {forgeName(it)}, opens in a new tab</span></a
               >
             {:else}
-              <span class="num plain">#{it.pullRequest.number}</span>
+              <span class="num plain">{prNumber(it.pullRequest)}</span>
             {/if}
             <span class="ttl u">{clean(it.pullRequest.title)}</span>
             {#if ago}<span class="when">merged {ago} ago</span>{/if}
@@ -176,8 +215,17 @@
           <ul class="parts">
             {#each it.parts as p, i (i)}
               <li class="part">
-                <span class="k k-{p.kind}">{KIND[p.kind]}</span>
-                <span class="v u">{partText(p)}</span>
+                <span class="k k-{p.kind}">{kindText(it, p.kind)}</span>
+                {#if p.kind === 'remoteBranch'}
+                  {@const tree = href ? branchHref(href, p.branch) : ''}
+                  <span class="v u"
+                    >branch {#if tree}<a class="br" href={tree} target="_blank" rel="noopener noreferrer"
+                        >{exact(p.branch)}<span class="visually-hidden">{' (opens in a new tab)'}</span></a
+                      >{:else}{exact(p.branch)}{/if} still on {forgeName(it)}</span
+                  >
+                {:else}
+                  <span class="v u">{partText(it, p)}</span>
+                {/if}
                 {#if p.kind === 'branch' && p.path}
                   <span class="where">in <span class="u">{exact(p.path)}</span></span>
                 {/if}
@@ -190,6 +238,7 @@
             {/each}
           </ul>
           <p class="verdict" class:wait={it.waiting}>{verdict(it)}</p>
+          <LeftoverLines {it} stale={lo.status === 'failed'} />
         </section>
       {/each}
       {#if items.length > 0}
@@ -198,8 +247,8 @@
       {#if held}
         <p class="held"><span class="hb">Held back:</span> {held} They still hold work, or sitboard could not be sure.</p>
       {/if}
-      {#if data.partial}
-        <p class="held">Some repositories could not be checked this time, have more than 100 branches, or GitHub may not have given every pull request: this list may be incomplete.</p>
+      {#if partial}
+        <p class="held">Some repositories could not be checked this time, have more than 100 branches, or GitHub or GitLab may not have given every pull or merge request: this list may be incomplete.</p>
       {/if}
     {/if}
   </div>
@@ -327,6 +376,14 @@
     color: var(--state-done);
     text-decoration: underline;
     text-underline-offset: 2px;
+  }
+  .br {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .br:hover {
+    color: var(--fg);
   }
   .num.plain {
     text-decoration: none;

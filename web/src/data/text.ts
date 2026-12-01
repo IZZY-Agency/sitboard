@@ -43,3 +43,17 @@ export function exact(s: string): string {
   if (lead === out.length) return '\\x20'.repeat(out.length);
   return '\\x20'.repeat(lead) + out.slice(lead, out.length - trail) + '\\x20'.repeat(trail);
 }
+
+// What a line the page shows to copy, or the server's words beside it, may
+// not hold: anything exact() would not show as it is (controls, newlines, bidi
+// and invisible characters, any space but the plain one, braille pattern blank
+// and the Hangul fillers, the replacement character), and the backslash, which
+// the server never writes. What is shown is what is copied and run. One policy
+// for the page (the Leftovers sheet's lines, a start's note); the table of
+// cases is internal/leftover/testdata/unshown.json.
+const UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}\u2800\u3164\u115F\u1160\uFFA0\uFFFD\\]|(?! )\p{Zs}/u;
+
+/** True when s holds nothing UNSHOWN refuses. */
+export function showable(s: string): boolean {
+  return !UNSHOWN.test(s);
+}

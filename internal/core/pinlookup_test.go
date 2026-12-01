@@ -22,13 +22,20 @@ type pinLister struct {
 	mu     sync.Mutex
 	by     map[model.ForgeRepo]model.RepoIssues
 	asked  []map[model.ForgeRepo][]int
+	mounts []map[model.ForgeRepo]string // each call's mount of each repository's pins
 	during func()
 	err    error
 }
 
-func (f *pinLister) OpenIssues(_ context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo][]int) ([]model.RepoIssues, error) {
+func (f *pinLister) OpenIssues(_ context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error) {
 	f.mu.Lock()
-	f.asked = append(f.asked, maps.Clone(pinned))
+	numbers := map[model.ForgeRepo][]int{}
+	f.mounts = append(f.mounts, map[model.ForgeRepo]string{})
+	for r, a := range pinned {
+		numbers[r] = a.Numbers
+		f.mounts[len(f.mounts)-1][r] = a.Mount
+	}
+	f.asked = append(f.asked, numbers)
 	during := f.during
 	f.during = nil
 	var out []model.RepoIssues
@@ -92,7 +99,7 @@ func pinKey(n int) string { return state.PinKey("github", model.GitHubHost, exRe
 
 func pin(t *testing.T, e *testEnv, n int) {
 	t.Helper()
-	if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), n, true); err != nil {
+	if err := setPin(e.board, model.GitHubRepo(exRepo), n, true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -211,7 +218,7 @@ func TestAReportMatchesThePinAsTheLookBegan(t *testing.T) {
 	gh.set(ri)
 	gh.mu.Lock()
 	gh.during = func() {
-		if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 99, false); err != nil {
+		if err := setPin(e.board, model.GitHubRepo(exRepo), 99, false); err != nil {
 			t.Error(err)
 		}
 		pin(t, e, 99)
@@ -243,7 +250,7 @@ func TestAPinMadeAgainDuringTheCallDoesNotShowItsAnswer(t *testing.T) {
 	gh.set(ri)
 	gh.mu.Lock()
 	gh.during = func() {
-		if err := e.board.SetIssuePin(model.GitHubRepo(exRepo), 99, false); err != nil {
+		if err := setPin(e.board, model.GitHubRepo(exRepo), 99, false); err != nil {
 			t.Error(err)
 		}
 		pin(t, e, 99)
@@ -302,8 +309,8 @@ func TestEveryPinIsAskedInOneLook(t *testing.T) {
 
 // A mount change never drops or re-keys a pin: a pin whose key names no
 // repository the board asks about (made under another mount) is dormant,
-// kept in the state file and not shown, and it comes back when its address
-// does. A GitLab pin is never asked by number (#182).
+// kept in the state file, not shown and not asked, and it comes back when
+// its address does (#182).
 func TestAMountChangeKeepsThePinsDormantUntilTheirAddressReturns(t *testing.T) {
 	repo := model.GitLabRepo(glHost, "Tools/Group/app")
 	gl := &pinLister{by: map[model.ForgeRepo]model.RepoIssues{repo: sampleIssues(repo, 1, 3)}}
@@ -311,7 +318,7 @@ func TestAMountChangeKeepsThePinsDormantUntilTheirAddressReturns(t *testing.T) {
 		o.Issues = map[model.Forge]source.IssueLister{model.ForgeGitLab: gl}
 	})
 	glab.subs = map[string]string{glHost: "Tools"}
-	key := state.PinKey("gitlab", glHost, "Tools/group/app", 5) // made under the mount "Tools"
+	key := state.PinKey("gitlab", glHost+"/Tools", "group/app", 5) // made under the mount "Tools"
 	if err := e.state.SetPin(key, true, tNow); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +352,7 @@ func TestAMountChangeKeepsThePinsDormantUntilTheirAddressReturns(t *testing.T) {
 		}
 		return asked, shown
 	}
-	if asked, shown := look("Tools"); len(asked) != 0 || shown != 1 {
+	if asked, shown := look("Tools"); !slices.Equal(asked, []int{5}) || shown != 1 {
 		t.Fatalf("under its mount: asked %v, shown %d", asked, shown)
 	}
 	for _, sub := range []string{"", "tools"} { // the key is spelled otherwise now
@@ -356,16 +363,18 @@ func TestAMountChangeKeepsThePinsDormantUntilTheirAddressReturns(t *testing.T) {
 			t.Fatalf("mount %q dropped the pin", sub)
 		}
 	}
-	if asked, shown := look("Tools"); len(asked) != 0 || shown != 1 {
+	if asked, shown := look("Tools"); !slices.Equal(asked, []int{5}) || shown != 1 {
 		t.Fatalf("back under its mount: asked %v, shown %d", asked, shown)
 	}
 }
 
-// A GitLab pin is never asked by number and nothing reports on it (#182):
-// a by-number answer that came anyway and a listed row both leave it as it
-// is, kept, with no closed mark (one from an earlier build is not served),
-// and outside the listed 30 it shows its number and link only.
-func TestAGitLabPinIsNeverAskedNorReported(t *testing.T) {
+// A GitLab pin is asked by number like a GitHub one (#182), and nothing
+// reports on it to the state file: a by-number answer and a listed row both
+// leave it as it is, kept, with no closed mark (one from an earlier build is
+// not served), even an answer that calls it gone. Outside the listed 30 it
+// shows what the answer says of it, open or closed, while that answer is
+// kept; a gone one shows its number and link only.
+func TestAGitLabPinIsAskedAndNeverReported(t *testing.T) {
 	repo := model.GitLabRepo(glHost, "group/app")
 	listed := sampleIssues(repo, 2, 3, 5)
 	listed.Pinned = []model.PinnedIssue{pinnedAnswer(6, model.PinGone), pinnedAnswer(9, model.PinClosed), pinnedAnswer(10, model.PinOpen)}
@@ -374,7 +383,7 @@ func TestAGitLabPinIsNeverAskedNorReported(t *testing.T) {
 		o.Issues = map[model.Forge]source.IssueLister{model.ForgeGitLab: gl}
 	})
 	glab.subs = map[string]string{glHost: ""}
-	key := func(n int) string { return state.PinKey("gitlab", glHost, "group/app", n) }
+	key := func(n int) string { return state.PinKey("gitlab", glHost+"/", "group/app", n) }
 	for _, n := range []int{5, 6, 9, 10} {
 		if err := e.state.SetPin(key(n), true, tNow); err != nil {
 			t.Fatal(err)
@@ -392,10 +401,8 @@ func TestAGitLabPinIsNeverAskedNorReported(t *testing.T) {
 	if len(calls) == 0 {
 		t.Fatal("no call")
 	}
-	for _, c := range calls {
-		if len(c) != 0 {
-			t.Fatalf("GitLab pins were asked: %v", c)
-		}
+	if asked := calls[len(calls)-1][repo]; !slices.Equal(asked, []int{5, 6, 9, 10}) {
+		t.Fatalf("GitLab pins asked: %v", asked)
 	}
 	pins, closed := e.state.Pins(), e.state.PinsClosed()
 	for _, n := range []int{5, 6, 9, 10} {
@@ -414,12 +421,13 @@ func TestAGitLabPinIsNeverAskedNorReported(t *testing.T) {
 		t.Fatalf("a GitLab answer reported %v", reports)
 	}
 	_, rows := pinnedRowsOf(t, e.board, repo)
-	if len(rows) != 3 {
+	if !slices.Equal(numbers(rows), []int{6, 9, 10}) {
 		t.Fatalf("pinned rows outside the list: %+v", rows)
 	}
+	want := map[int]contract.OpenIssueState{6: "", 9: contract.OpenIssueClosed, 10: contract.OpenIssueOpen}
 	for _, r := range rows {
-		if r.Title != "" || r.URL != model.ForgeIssueURL(repo, r.Number) || r.State == contract.OpenIssueClosed {
-			t.Fatalf("a GitLab pin outside the list shows more than its number and link: %+v", r)
+		if r.State != want[r.Number] || (r.Title == "") != (r.Number == 6) || r.URL != model.ForgeIssueURL(repo, r.Number) {
+			t.Fatalf("pinned row %+v, want state %q", r, want[r.Number])
 		}
 	}
 }
@@ -488,7 +496,7 @@ func TestAPinMadeAgainShowsNoEarlierDetails(t *testing.T) {
 	if _, pinned := pinnedRowsOf(t, e.board, repo); len(pinned) != 1 || pinned[0].Title == "" {
 		t.Fatalf("setup: %+v", pinned)
 	}
-	if err := e.board.SetIssuePin(repo, 77, false); err != nil {
+	if err := setPin(e.board, repo, 77, false); err != nil {
 		t.Fatal(err)
 	}
 	rev := e.board.Snapshot().Issues.Rev

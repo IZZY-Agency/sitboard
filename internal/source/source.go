@@ -151,9 +151,11 @@ type IssueLister interface {
 	// answered OK (open, closed, or gone: no such issue for this login). A
 	// number with no answer is left out: an error, a partial answer, or past
 	// model.MaxPinsAsked (model.PinsToAsk: the first ones are asked). Numbers are 1 to
-	// 2^31-1; others are not asked. GitLab's lister asks none and answers no
-	// Pinned (#182); the core gives it none.
-	OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo][]int) ([]model.RepoIssues, error)
+	// 2^31-1; others are not asked. GitLab's lister asks them only over a
+	// route verified for the login, under the mount the board chose them
+	// under (model.PinsAsk), and only as many as fit a call: the rest get no
+	// answer this time (#182).
+	OpenIssues(ctx context.Context, repos []model.ForgeRepo, pinned map[model.ForgeRepo]model.PinsAsk) ([]model.RepoIssues, error)
 }
 
 // PREvidence is what Leftovers asks GitHub; the GitHub PRProvider implements
@@ -165,6 +167,11 @@ type PREvidence interface {
 	// repo is on GitHub; any other is an error.
 	Evidence(ctx context.Context, repo model.ForgeRepo, branches []string) (model.PREvidence, error)
 }
+
+// ErrUndrained is a tool that exited 0 whose output could not all be read:
+// something it started kept its output open. It ran to its end; what it
+// printed may be incomplete.
+var ErrUndrained = errors.New("exited 0, output not drained")
 
 // ErrRepoNotFound is returned by Lookup for a repo GitHub does not know or
 // does not show to the account: gone, renamed, or private.

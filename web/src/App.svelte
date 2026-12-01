@@ -19,6 +19,8 @@
   import { createLeftoversClient, type LeftoversClient } from './data/leftovers';
   import { createIssuesClient, issuesShown, knownNoAgent, noAgentFromList, pinKey, noAgentOfProjects, openIssuesOf, withoutIssueCounts, type IssuesClient } from './data/issues';
   import { IssuesState } from './data/issues.svelte';
+  import { StartState } from './data/start.svelte';
+  import { createStartClient, type StartClient } from './data/start';
   import IssuesButton from './components/IssuesButton.svelte';
   import IssuesPanel from './components/IssuesPanel.svelte';
   import CatchupButton from './components/CatchupButton.svelte';
@@ -44,13 +46,19 @@
     catchup = createCatchupClient((...a) => fetch(...a)),
     leftovers = createLeftoversClient((...a) => fetch(...a)),
     issues = createIssuesClient((...a) => fetch(...a)),
+    start = createStartClient((...a) => fetch(...a)),
     tick: every = 10_000,
     permission = browserPermission(),
-  }: { feed: Feed; actions: Actions; catchup?: CatchupClient; leftovers?: LeftoversClient; issues?: IssuesClient; tick?: number; permission?: Permission } = $props();
+  }: { feed: Feed; actions: Actions; catchup?: CatchupClient; leftovers?: LeftoversClient; issues?: IssuesClient; start?: StartClient; tick?: number; permission?: Permission } = $props();
 
   const board = new BoardState(() => actions);
   const cu = new CatchupState(() => catchup);
   const is = new IssuesState(() => issues);
+  const st = new StartState(() => start);
+  // A start or preview that finds the list out of date reads it again.
+  st.onstale = () => void is.refresh();
+  // A start route's 401 or 403 is the page's lost key, as any other read's.
+  st.onlost = () => is.lose();
   // Every critter on the page reads its move on a change of state from here.
   setContext(MOVES, board.moves);
   let view = $state<View>(loadView());
@@ -135,7 +143,7 @@
   const onsetting = (p: { id: string; name: string }, mode: GroupingMode) => board.setFolderGrouping(p, mode);
   // A pin shows at once in the Issues panel; a refusal takes it back and says why as the other actions do.
   const onpin = (repoKey: string, req: IssuePinRequest): void =>
-    void is.pin(repoKey, req, (r) => board.pinIssue(r, { issue: pinKey({ key: repoKey }, r.number), retry: () => onpin(repoKey, req) }));
+    void is.pin(repoKey, req, (r) => board.pinIssue(r, { issue: pinKey({ key: repoKey }, r.number, r.legacy), retry: () => onpin(repoKey, req) }));
   // A refused pin's notice shows inside the Issues panel while it is open (in its tab order).
   const pinNotice = $derived(board.notice?.kind === 'failed' && board.notice.issue ? board.notice : null);
   const onauto = (s: GroupingSetting) => board.setFolderGrouping({ id: s.projectId, name: s.name }, 'auto');
@@ -152,6 +160,10 @@
   });
   // A lost key (see the Issues part below) takes the issue counts off the page.
   const keyLost = $derived(board.conn === 'unauthorized' || cu.status === 'unauthorized' || is.status === 'unauthorized');
+  // The starts' options, choices and results go with it.
+  $effect(() => {
+    if (keyLost) untrack(() => st.lose());
+  });
   // Header counts stay totals: top-level projects, whatever is selected.
   // The grouping is worked out once per snapshot and shared by everything below.
   const grp = $derived(snap ? groupingOf(keyLost ? withoutIssueCounts(snap) : snap) : null);
@@ -377,7 +389,7 @@
   {/if}
   <!-- An open panel stays through a lost key, cleared, with its alert and Close. -->
   {#if issuesOpen && (showIssues || keyLost)}
-    <IssuesPanel id={ISSUES_ID} {is} {now} summary={snap?.issues} projects={selProjects} scope={scope} gitlabHosts={ix?.gitlabHosts ?? []} cards={ix?.byId} {onpin} notice={pinNotice} ondismiss={() => board.dismiss()} toggle={issuesBtn} top={panelTop} onclose={closeIssues} />
+    <IssuesPanel id={ISSUES_ID} {is} {now} summary={snap?.issues} projects={selProjects} scope={scope} gitlabHosts={ix?.gitlabHosts ?? []} cards={ix?.byId} {onpin} {st} notice={pinNotice} ondismiss={() => board.dismiss()} toggle={issuesBtn} top={panelTop} onclose={closeIssues} />
   {/if}
   {#if spendOpen && showCatchup && snap}
     <SpendPanel id={SPEND_ID} spend={snap.spend} {now} toggle={spendBtn} top={panelTop} onclose={closeSpend} />

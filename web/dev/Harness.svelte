@@ -12,6 +12,8 @@
     leftovers,
     issue,
     issues,
+    start,
+    starts,
   }: {
     scenario: string;
     scenarios: readonly string[];
@@ -22,8 +24,10 @@
     leftovers: readonly string[];
     issue: string;
     issues: readonly string[];
+    start: string;
+    starts: readonly string[];
   } = $props();
-  const q = (s: string, c: string, l: boolean, lo = leftover, i = issue) => `?s=${s}&c=${c}&l=${lo}&i=${i}${l ? '&live=1' : ''}`;
+  const q = (s: string, c: string, l: boolean, lo = leftover, i = issue, st = start) => `?s=${s}&c=${c}&l=${lo}&i=${i}&start=${st}${l ? '&live=1' : ''}`;
 </script>
 
 <div class="bar" data-harness={marker}>
@@ -43,6 +47,10 @@
   <span>issues:</span>
   {#each issues as i (i)}
     <a href={q(scenario, catchup, live, leftover, i)} aria-current={i === issue ? 'page' : undefined}>{i}</a>
+  {/each}
+  <span>start:</span>
+  {#each starts as st (st)}
+    <a href={q(scenario, catchup, live, leftover, issue, st)} aria-current={st === start ? 'page' : undefined}>{st}</a>
   {/each}
 </div>
 

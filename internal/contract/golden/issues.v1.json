@@ -66,7 +66,7 @@
       "forge": "gitlab",
       "host": "gitlab.example.com",
       "repo": "example-group/example-project",
-      "key": "gitlab:gitlab.example.com/example-group/example-project",
+      "key": "gitlab:gitlab.example.com/example-group/example-project@/",
       "state": "pending",
       "open": 0,
       "issues": [],

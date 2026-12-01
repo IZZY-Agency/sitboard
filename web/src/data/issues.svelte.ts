@@ -68,7 +68,7 @@ export class IssuesState {
    * puts it back as the list has it.
    */
   async pin(repoKey: string, req: IssuePinRequest, send: (req: IssuePinRequest) => Promise<boolean>): Promise<boolean> {
-    const k = pinKey({ key: repoKey }, req.number);
+    const k = pinKey({ key: repoKey }, req.number, req.legacy);
     const seq = ++this.#seq;
     this.#pinSeq.set(k, seq);
     this.#pinAt.delete(k);

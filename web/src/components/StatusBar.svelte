@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { GroupingSetting, Snapshot } from '../contract.gen';
-  import { SOURCE_LABEL, sourceLine } from '../data/derive';
+  import { readGitlabHosts, SOURCE_LABEL, sourceLine } from '../data/derive';
   import { clean } from '../data/text';
   import { statusVersion } from '../data/about';
   import { sourceRead } from '../data/words';
@@ -8,7 +8,7 @@
   import About, { type Refocus } from './About.svelte';
   import GroupingPanel from './GroupingPanel.svelte';
   import LeftoversSheet from './LeftoversSheet.svelte';
-  import { leftoversLink, type LeftoversClient } from '../data/leftovers';
+  import { leftoversLink, readGenerations, type LeftoversClient } from '../data/leftovers';
 
   let {
     snapshot,
@@ -210,7 +210,7 @@
     </div>
   {/if}
   {#if lopen && leftovers}
-    <LeftoversSheet id={LEFTOVERS_ID} client={leftovers} projects={projectNames} toggle={lbtn} onclose={closeLeftovers} />
+    <LeftoversSheet id={LEFTOVERS_ID} client={leftovers} projects={projectNames} gitlabHosts={snapshot ? readGitlabHosts(snapshot.gitlabHosts) : []} gitlabGenerations={readGenerations(snapshot?.gitlabGenerations)} toggle={lbtn} onclose={closeLeftovers} />
   {/if}
   {#if gopen && onauto}
     <GroupingPanel id={GROUPING_ID} {settings} toggle={gbtn} onclose={closeGrouping} {onauto} />

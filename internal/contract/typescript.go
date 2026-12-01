@@ -52,11 +52,16 @@ func enumList() []enumDef {
 		enumOf(LeftoverKinds...),
 		enumOf(LeftoversStates...),
 		enumOf(HeldReasons...),
+		enumOf(NotSafeReasons...),
 		enumOf(GroupingModes...),
 		enumOf(IssuesStates...),
 		enumOf(RepoIssuesStates...),
 		enumOf(IssueKinds...),
 		enumOf(OpenIssueStates...),
+		enumOf(StartTools...),
+		enumOf(StartModes...),
+		enumOf(StartTerminals...),
+		enumOf(StartOpenings...),
 	}
 }
 
@@ -95,6 +100,10 @@ func structList() []reflect.Type {
 		reflect.TypeFor[GroupingSetting](),
 		reflect.TypeFor[GroupingRequest](),
 		reflect.TypeFor[IssuePinRequest](),
+		reflect.TypeFor[IssueStartOptions](),
+		reflect.TypeFor[StartToolModes](),
+		reflect.TypeFor[IssueStartRequest](),
+		reflect.TypeFor[IssueStarted](),
 		reflect.TypeFor[CatchupReadRequest](),
 	}
 }
@@ -111,6 +120,8 @@ var paths = []struct{ name, path string }{
 	{"forgetGrouping", PathForgetGrouping},
 	{"groupingSetting", PathGroupingSetting},
 	{"issuePin", PathIssuePin},
+	{"issueStartOptions", PathIssueStartOptions},
+	{"issueStart", PathIssueStart},
 }
 
 // TypeScript returns the content of web/src/contract.gen.ts. It panics when a
@@ -204,6 +215,11 @@ func tsType(t reflect.Type, enums map[reflect.Type]string, structs map[reflect.T
 		return tsType(t.Elem(), enums, structs) + "[]"
 	case reflect.Pointer:
 		return tsType(t.Elem(), enums, structs)
+	case reflect.Map:
+		if t.Key().Kind() != reflect.String || t.Key().Name() != "string" {
+			panic(fmt.Sprintf("contract: map key %s is not a plain string", t.Key()))
+		}
+		return "Record<string, " + tsType(t.Elem(), enums, structs) + ">"
 	case reflect.Struct:
 		if !structs[t] {
 			panic(fmt.Sprintf("contract: struct %s is not in structList", t.Name()))

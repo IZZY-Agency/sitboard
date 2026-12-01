@@ -66,9 +66,11 @@ func api(opts Options) http.Handler {
 }
 
 // routes are the API paths; each call has its own count of open event
-// streams, so api, which calls it once, holds one for the server.
+// streams and its own start hold, so api, which calls it once, holds one of
+// each for the server.
 func routes(opts Options) map[string]route {
-	var streams atomic.Int32 // event streams open now
+	var streams atomic.Int32  // event streams open now
+	st := newStarts(opts.Now) // the start hold, one for the server as streams is
 	return map[string]route{
 		contract.PathSnapshot: {http.MethodGet, contract.Snapshot{}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, opts.Board.Snapshot())
@@ -106,12 +108,14 @@ func routes(opts Options) map[string]route {
 			}
 			writeJSON(w, l)
 		}},
-		contract.PathJump:            {http.MethodPost, nil, jump(opts)},
-		contract.PathSeen:            {http.MethodPost, nil, seen(opts)},
-		contract.PathCatchupRead:     {http.MethodPost, nil, catchupRead(opts)},
-		contract.PathForgetGrouping:  {http.MethodPost, nil, forgetGrouping(opts)},
-		contract.PathGroupingSetting: {http.MethodPost, nil, groupingSetting(opts)},
-		contract.PathIssuePin:        {http.MethodPost, nil, issuePin(opts)},
+		contract.PathJump:              {http.MethodPost, nil, jump(opts)},
+		contract.PathSeen:              {http.MethodPost, nil, seen(opts)},
+		contract.PathCatchupRead:       {http.MethodPost, nil, catchupRead(opts)},
+		contract.PathForgetGrouping:    {http.MethodPost, nil, forgetGrouping(opts)},
+		contract.PathGroupingSetting:   {http.MethodPost, nil, groupingSetting(opts)},
+		contract.PathIssuePin:          {http.MethodPost, nil, issuePin(opts)},
+		contract.PathIssueStartOptions: {http.MethodGet, contract.IssueStartOptions{}, startOptions(opts)},
+		contract.PathIssueStart:        {http.MethodPost, contract.IssueStarted{}, startIssue(opts, st)},
 	}
 }
 
