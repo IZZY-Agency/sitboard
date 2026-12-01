@@ -272,6 +272,7 @@ type slowStore struct {
 	mu      sync.Mutex
 	entered chan struct{}
 	resume  chan struct{}
+	closing chan struct{} // closed when Close is called, before it waits
 	held    func() bool
 	early   atomic.Bool // the write landed after the lock was let go
 }
@@ -288,6 +289,7 @@ func (s *slowStore) SetSeen(id string, at time.Time) error {
 }
 
 func (s *slowStore) Close() {
+	close(s.closing)
 	s.mu.Lock() // like the file store: waits for the write in progress
 	defer s.mu.Unlock()
 	s.Store.Close()
@@ -299,7 +301,7 @@ func TestUnlockLetsAWriteInProgressFinishFirst(t *testing.T) {
 	home := t.TempDir()
 	env := testEnv(home)
 	var file string
-	slow := &slowStore{entered: make(chan struct{}), resume: make(chan struct{})}
+	slow := &slowStore{entered: make(chan struct{}), resume: make(chan struct{}), closing: make(chan struct{})}
 	env.openStore = func(f string) (state.Store, error) {
 		file = f
 		st, err := state.Open(f)
@@ -323,7 +325,11 @@ func TestUnlockLetsAWriteInProgressFinishFirst(t *testing.T) {
 	<-slow.entered
 	unlocked := make(chan struct{})
 	go func() { unlock(); close(unlocked) }()
-	time.Sleep(100 * time.Millisecond) // unlock is under way
+	select { // unlock is under way: it stops the store
+	case <-slow.closing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("unlock never stopped the store")
+	}
 	close(slow.resume)
 	if err := <-wrote; err != nil {
 		t.Fatal(err)

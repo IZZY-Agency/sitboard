@@ -125,15 +125,18 @@ func TestCaughtUpIsSavedAndAStaleListRefused(t *testing.T) {
 		t.Fatalf("a list of the last run: %d, want 409", code)
 	}
 	// The same session read again after the restart: still read.
-	feed.send <- model.SessionFact{Key: model.SessionKey{Tool: model.ToolClaude, ID: "44444444-4444-4444-8444-444444444444"},
+	again := model.SessionFact{Key: model.SessionKey{Tool: model.ToolClaude, ID: "44444444-4444-4444-8444-444444444444"},
 		Live: model.Of(false), Ended: true, EndedAt: at, Backfill: true, TurnEnds: []time.Time{at}}
-	for range 100 {
-		if len(feed.send) == 0 {
-			break
+	// The feed applies one fact at a time (its emit is the board's Apply) and
+	// holds one more: the third send goes in only once the first is applied.
+	// The same fact applied again changes nothing.
+	for range 3 {
+		select {
+		case feed.send <- again:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the feed did not take the fact")
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	time.Sleep(100 * time.Millisecond) // applied
 	if n := len(get(t, second).Items); n != 0 {
 		t.Fatalf("%d items after the restart", n)
 	}

@@ -97,7 +97,9 @@ func TestEndedSessionsLeftOut(t *testing.T) {
 	writeFile(t, filepath.Join(filepath.Dir(sub), cli, "subagents", "agent-a1.jsonl"), fixture(t, "subagent.jsonl"))
 	c := run(t, e.adapter())
 	c.wait(t, 2*time.Second, "the interactive one", ended(cli))
-	time.Sleep(200 * time.Millisecond) // several passes
+	// BackfillDone comes once every transcript taken in at the start has had
+	// its last pass, and a session that pass sends is out before it.
+	c.wait(t, 2*time.Second, "every last pass", backfillDone)
 	for _, x := range c.all() {
 		if s, ok := x.(model.SessionFact); ok && s.Key.ID != cli {
 			t.Fatalf("%s sent: %+v", s.Key.ID, s)
@@ -484,14 +486,26 @@ func TestNewWorkComesBeforeTheEndedLeft(t *testing.T) {
 	a := e.endedTranscript(endedID, "", fixedNow)
 	b := e.endedTranscript(second, strings.Repeat(turnAt("2026-11-17T08:40:00Z"), 50), fixedNow)
 	live := e.transcript(alphaF, coordID, "coordinator.jsonl")
-	ix := newIndexer(e.adapter())
+	ad := e.adapter()
+	// The indexer reads the clock first thing in each session's pass: once it
+	// has, the pass holds the first set of jobs, and it cannot get past the
+	// first ended session before the test takes its result.
+	started := make(chan struct{})
+	var once sync.Once
+	now := ad.now
+	ad.now = func() time.Time { once.Do(func() { close(started) }); return now() }
+	ix := newIndexer(ad)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ix.run(ctx)
 	ja := job{id: endedID, main: a, subDirs: []string{"none"}, ended: true}
 	jb := job{id: second, main: b, subDirs: []string{"none"}, ended: true}
 	ix.want(map[string]job{endedID: ja, second: jb})
-	time.Sleep(100 * time.Millisecond) // the indexer waits to hand over the first
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the indexer never started the pass")
+	}
 	ix.want(map[string]job{endedID: ja, second: jb, coordID: {id: coordID, main: live, subDirs: []string{"none"}}})
 	var got []string
 	for range 3 {
@@ -563,13 +577,13 @@ func TestProbeTakesAnAnswerAlreadyIn(t *testing.T) {
 	}
 }
 
-// next is the indexer's next result, or a failure after two seconds.
+// next is the indexer's next result, or a failure after ten seconds.
 func next(t *testing.T, ix *indexer) result {
 	t.Helper()
 	select {
 	case r := <-ix.results:
 		return r
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second): // bounds a hang only: a loaded machine may take seconds
 		t.Fatal("no result")
 		return result{}
 	}
@@ -657,9 +671,11 @@ func TestOldDeadRecordIsNotIndexed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := run(t, e.adapter())
+	a := e.adapter()
+	ps := countPasses(a)
+	c := run(t, a)
 	c.wait(t, 2*time.Second, "ended", ended(coordID))
-	time.Sleep(200 * time.Millisecond) // several passes
+	ps.settle(t) // a pass that had the ended session to index, if it were wanted
 	for _, x := range c.all() {
 		if s, ok := x.(model.SessionFact); ok && s.Model.OK {
 			t.Fatalf("indexed: %+v", s)
@@ -668,6 +684,45 @@ func TestOldDeadRecordIsNotIndexed(t *testing.T) {
 }
 
 func backfillDone(f model.Fact) bool { _, ok := f.(model.BackfillDone); return ok }
+
+// passes counts the indexer's passes (a.beforeIndex runs at the start of
+// each).
+type passes struct {
+	mu sync.Mutex
+	n  int
+}
+
+func countPasses(a *adapter) *passes {
+	p := &passes{}
+	a.beforeIndex = func() { p.mu.Lock(); p.n++; p.mu.Unlock() }
+	return p
+}
+
+// settle returns once four more passes have started. Each pass starts on a
+// want the registry made after the previous pass started, and the registry
+// takes in a result before it wants again. So the second pass from now reads
+// the jobs as the registry holds them now, and every result it sends has
+// been taken in (and its fact sent) before the fourth starts.
+func (p *passes) settle(t *testing.T) {
+	t.Helper()
+	p.mu.Lock()
+	want := p.n + 4
+	p.mu.Unlock()
+	deadline := time.After(10 * time.Second)
+	for {
+		p.mu.Lock()
+		got := p.n
+		p.mu.Unlock()
+		if got >= want {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("%d of 4 more indexer passes ran", got+4-want)
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
 
 // Review of #82, A: BackfillDone comes once the sessions that had ended
 // before the start are read, never before; found sessions carry Backfill.
@@ -728,7 +783,10 @@ func TestHeadlessIsOneRule(t *testing.T) {
 		g, ok := f.(model.SessionGone)
 		return ok && g.Key.ID == coordID
 	})
-	time.Sleep(150 * time.Millisecond)
+	// The IDE and MCP sessions are taken in at the start: BackfillDone comes
+	// once both have had their last pass. The -p run sends nothing after it
+	// is withdrawn (its last pass withdrew it).
+	c.wait(t, 2*time.Second, "every last pass", backfillDone)
 	for _, x := range c.all() {
 		if f, ok := x.(model.SessionFact); ok && (f.Key.ID == mcp || (f.Key.ID == coordID && f.Model.OK && !f.Headless) || (f.Key.ID == ide && f.Headless)) {
 			t.Fatalf("headless session sent: %+v", f)
@@ -897,7 +955,9 @@ func TestSecondEndGetsItsLastPass(t *testing.T) {
 	e.setProc(4242, procStart)
 	e.record(4242, nil)
 	tr := e.transcript(alphaF, coordID, "coordinator.jsonl")
-	c := run(t, e.adapter())
+	a := e.adapter()
+	ps := countPasses(a)
+	c := run(t, a)
 	c.wait(t, 2*time.Second, "indexed", session(coordID, func(f model.SessionFact) bool { return f.Model.OK }))
 	end := func() {
 		e.setProc(4242, "")
@@ -907,10 +967,10 @@ func TestSecondEndGetsItsLastPass(t *testing.T) {
 	}
 	end()
 	c.wait(t, 2*time.Second, "first end", ended(coordID))
-	time.Sleep(150 * time.Millisecond) // its last pass is in
+	ps.settle(t)      // its last pass is in
+	n := len(c.all()) // before the session comes back: a fact sent at once is still seen
 	e.setProc(4242, procStart)
 	e.record(4242, nil)
-	n := len(c.all())
 	deadline := time.Now().Add(2 * time.Second)
 	for back := false; !back; {
 		for _, x := range c.all()[n:] {

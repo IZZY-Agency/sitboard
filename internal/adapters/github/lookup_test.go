@@ -460,6 +460,11 @@ func TestConcurrentSameLookupsShareOneCall(t *testing.T) {
 		return fixture(t, "lookup.json"), nil
 	}}
 	p := newTestProvider(f, &clock{t: time.Now()})
+	// Lookup asks found right after its cache check and right before it
+	// joins the call under way or starts one: once all five have asked,
+	// none can find the call over, since it waits for release.
+	asked := make(chan struct{}, 5)
+	p.found = func(string) string { asked <- struct{}{}; return "/usr/bin/gh" }
 	var wg sync.WaitGroup
 	results := make([]int, 5)
 	for i := range results {
@@ -471,7 +476,13 @@ func TestConcurrentSameLookupsShareOneCall(t *testing.T) {
 			results[i] = len(prs)
 		})
 	}
-	time.Sleep(50 * time.Millisecond) // let all five start and wait on the one call
+	for range 5 {
+		select {
+		case <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("not all five lookups reached the gh call")
+		}
+	}
 	close(release)
 	wg.Wait()
 	if n := f.apiCalls(); n != 1 {

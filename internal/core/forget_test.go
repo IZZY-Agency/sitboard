@@ -443,14 +443,23 @@ func TestTickDoesNotHoldTheBoardWhileWriting(t *testing.T) {
 	e.clock.Set(e.clock.Now().Add(umbrellaRewrite)) // the hold's time is due to be written
 	_ = e.board.Snapshot()
 	e.board.writeMu.Lock() // a slow disk, in another writer
+	// flushGap runs in the tick right before it takes the write lock: from
+	// then on the tick waits on it.
+	atWrite := make(chan struct{})
+	e.board.flushGap = func() { close(atWrite) }
 	done := make(chan struct{})
 	go func() {
 		e.board.tick()
 		close(done)
 	}()
+	select {
+	case <-atWrite:
+	case <-time.After(5 * time.Second):
+		e.board.writeMu.Unlock()
+		t.Fatal("the tick had nothing to write")
+	}
 	served := make(chan struct{})
 	go func() {
-		time.Sleep(50 * time.Millisecond) // the tick is waiting on the write lock by now
 		_ = e.board.Snapshot()
 		e.board.Apply(model.SessionGone{Key: claudeKey("nobody")})
 		close(served)

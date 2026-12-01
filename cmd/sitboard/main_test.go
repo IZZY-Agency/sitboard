@@ -346,7 +346,15 @@ func TestInterruptShutsDownWithin2s(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = idle.Close() }()
-	time.Sleep(20 * time.Millisecond)
+	// The server accepts connections one at a time, in the order they came:
+	// once a request on a connection opened after the idle one is answered,
+	// the idle one is accepted, and Shutdown counts it.
+	after := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	if resp, err := after.Get("http://127.0.0.1:" + r.port + "/"); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+	}
 	began := time.Now()
 	r.stop(t)
 	if d := time.Since(began); d > 2*time.Second {

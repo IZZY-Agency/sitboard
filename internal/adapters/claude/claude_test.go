@@ -282,7 +282,8 @@ func TestBadRecordsAreSkipped(t *testing.T) {
 	e.setProc(4242, procStart)
 	c := run(t, e.adapter())
 	c.wait(t, 2*time.Second, "the good one", session(coordID, func(model.SessionFact) bool { return true }))
-	time.Sleep(100 * time.Millisecond)
+	// SourceReady comes after the first rescan, which read every record.
+	c.wait(t, 2*time.Second, "the first rescan", func(f model.Fact) bool { _, ok := f.(model.SourceReady); return ok })
 	for _, f := range c.all() {
 		if s, ok := f.(model.SessionFact); ok && s.Key.ID != coordID {
 			t.Fatalf("bad record emitted: %+v", s.Key)
@@ -367,7 +368,6 @@ func TestStatusChangeEmitsWithinOneSecond(t *testing.T) {
 	a.tick, a.liveTick = time.Hour, time.Hour // only the file watch may deliver the change
 	c := run(t, a)
 	c.wait(t, 2*time.Second, "busy", session(coordID, func(f model.SessionFact) bool { return f.Status == model.Of(model.StatusBusy) }))
-	time.Sleep(50 * time.Millisecond)
 	e.record(4242, func(m map[string]any) { m["status"] = "idle" })
 	c.wait(t, time.Second, "finished", session(coordID, func(f model.SessionFact) bool { return f.Status == model.Of(model.StatusFinished) }))
 }
@@ -485,7 +485,7 @@ func TestTerminalIDReadOncePerProcess(t *testing.T) {
 	e.record(4242, nil)
 	c := run(t, e.adapter())
 	c.wait(t, 2*time.Second, "fact", session(coordID, func(f model.SessionFact) bool { return f.TerminalID == termCoord }))
-	time.Sleep(200 * time.Millisecond) // several rescans
+	waitScans(t, e, 2) // the first of them is a whole rescan after the fact
 	e.mu.Lock()
 	n := len(e.reads)
 	e.mu.Unlock()

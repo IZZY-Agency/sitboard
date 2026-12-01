@@ -163,6 +163,10 @@ type Board struct {
 	// the changes and writing them, where a ForgetGrouping can fall. Set it
 	// before the board ticks; a tick reads it without a lock.
 	flushGap func()
+	// resolveQueued, when set (tests only), runs when a git lookup finds
+	// every slot taken, just before it waits for one. Set it before the
+	// board's first lookup.
+	resolveQueued func()
 
 	// Pins asked of the forge (pinlookup.go), all under b.mu.
 	pinSerial     uint64                        // moves at every pin or unpin (SetIssuePin)
@@ -364,7 +368,14 @@ func (b *Board) startResolveAsLocked(folder string, touch bool) {
 	b.resolving.Add(1)
 	go func() {
 		defer b.resolving.Done()
-		resolveSlots <- struct{}{} // at most maxResolves git lookups at once
+		select { // at most maxResolves git lookups at once
+		case resolveSlots <- struct{}{}:
+		default:
+			if b.resolveQueued != nil {
+				b.resolveQueued()
+			}
+			resolveSlots <- struct{}{}
+		}
 		repo, plain, failed := b.resolve(folder, touch)
 		<-resolveSlots
 		defer b.flushSeen()

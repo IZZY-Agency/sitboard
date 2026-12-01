@@ -555,11 +555,16 @@ func TestLastSelectedAtFromTheTree(t *testing.T) {
 		}
 		return n
 	}
-	// An unchanged tree emits no selection again; a newer time does.
+	// An unchanged tree emits no selection again; a newer time does. The
+	// reloads run one after the other: once the first has read the tree, the
+	// second reads the new one, and what the first emits is in before what
+	// the second does.
+	reads := f.count("tree")
 	_, _ = io.WriteString(w, `{"kind":"tree.changed","ts":1,"seq":1,"payload":{}}`+"\n")
-	time.Sleep(60 * time.Millisecond)
-	if n := count(); n != 2 {
-		t.Fatalf("selections after an unchanged reload = %d, want 2", n)
+	for deadline := time.Now().Add(5 * time.Second); f.count("tree") == reads; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the tree was not read again")
+		}
 	}
 	f.setTree(withSel("1794913000", "1794900000"))
 	_, _ = io.WriteString(w, `{"kind":"tree.changed","ts":2,"seq":2,"payload":{}}`+"\n")
