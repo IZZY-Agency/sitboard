@@ -392,13 +392,70 @@ func TestPassWaitsForLookupsOnce(t *testing.T) {
 		}
 	}
 	tls[0].probeUntil = time.Time{}
-	before := time.Now()
+	pr.now = func() time.Time { return fixedNow } // the prober's clock, which a tailer outside a pass reads
 	if _, err := tls[0].update(context.Background(), fixedNow.Add(folderRecheck)); err != nil {
 		t.Fatal(err)
 	}
 	after := got()
-	if len(after) != len(waits)+1 || after[len(waits)].Before(before.Add(pr.budget)) {
-		t.Fatalf("outside a pass: waits %v, want one until the budget from %v", after[len(waits):], before)
+	if want := fixedNow.Add(pr.budget); len(after) != len(waits)+1 || !after[len(waits)].Equal(want) {
+		t.Fatalf("outside a pass: waits %v, want one until %v, the budget from the prober's clock", after[len(waits):], want)
+	}
+}
+
+// Every deadline the indexer sets is on the prober's clock: the pass's, which
+// a live session waits on, and an ended session's own (#201).
+func TestPassDeadlinesAreOnTheProbersClock(t *testing.T) {
+	e := newEnv(t)
+	const liveID = "88888888-8888-4888-8888-888888888888"
+	live := e.endedTranscript(liveID, "", fixedNow)
+	gone := e.endedTranscript(endedID, "", fixedNow)
+	ad := e.adapter()
+	asked := make(chan struct{}, 64) // a token for each deadline waited on
+	ad.prober = testProber(t, func(jobs []probeJob, _ string) []probeResult {
+		<-asked // a lookup answers once its session waits on its deadline
+		out := make([]probeResult, 0, len(jobs))
+		for _, j := range jobs {
+			out = append(out, probeResult{probeJob: j, group: j.folder})
+		}
+		return out
+	})
+	var mu sync.Mutex
+	var waits []time.Time
+	ad.prober.expiry = func(until time.Time) <-chan time.Time {
+		mu.Lock()
+		waits = append(waits, until)
+		mu.Unlock()
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		return nil // the deadline never fires: the answer ends the wait
+	}
+	ad.prober.now = func() time.Time { return fixedNow }
+	ix := newIndexer(ad)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ix.run(ctx)
+	ix.want(map[string]job{
+		liveID:  {id: liveID, main: live, subDirs: []string{"none"}},
+		endedID: {id: endedID, main: gone, subDirs: []string{"none"}, ended: true},
+	})
+	for range 2 {
+		select {
+		case <-ix.results:
+		case <-time.After(30 * time.Second): // a hang, not the verdict
+			t.Fatal("a session was never sent")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(waits) < 2 {
+		t.Fatalf("%d waits for 2 sessions", len(waits))
+	}
+	for i, w := range waits {
+		if want := fixedNow.Add(ad.prober.budget); !w.Equal(want) {
+			t.Fatalf("wait %d until %v, want %v: not set from the prober's clock", i, w, want)
+		}
 	}
 }
 
@@ -482,6 +539,13 @@ func TestOneProberPerProcess(t *testing.T) {
 	if a.prober != procProber || cap(procProber.slots) != maxProbes || procProber.budget != probeBudget ||
 		procProber.run == nil || procProber.expiry == nil {
 		t.Fatal("the adapter does not use the process's prober, or it is incomplete")
+	}
+	// Its clock is the real one: tests alone set now. Not a timing: the
+	// monotonic clock orders the three readings.
+	before := time.Now()
+	got := procProber.clock()
+	if procProber.now != nil || got.Before(before) || got.After(time.Now()) {
+		t.Fatalf("the process's prober reads %v, not the real clock", got)
 	}
 	// One batch through it, to the end: real lookups, the real deadline. It is
 	// not timed: a loaded machine may need more than one update.

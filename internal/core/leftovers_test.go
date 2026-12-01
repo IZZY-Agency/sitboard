@@ -1807,17 +1807,29 @@ func TestLeftoversRefusalFoundByEvidence(t *testing.T) {
 		e.board.mu.Lock()
 		before := e.board.hostStampLocked(glHost)
 		e.board.mu.Unlock()
+		// The check again gets no answer, so it keeps the hold (a yes would
+		// lift it: noteHostLocked).
+		gl.setHost(glHost, errors.New("fake: no answer"))
+		asked, _, _ := gl.counts()
 		e.board.tick()
 		if l := list(t, e.board); len(l.Items) != 0 || !l.Partial {
 			t.Fatalf("%s: list = %+v", name, l)
 		}
+		// The look's answer may come before or after the tick's own refresh
+		// starts the due checks; the refresh it asks for (kickRefresh, as Run
+		// runs it) starts the check at once either way. The clock has not
+		// moved since the first tick asked about the host: only the refusal
+		// makes it due again (hostEvery).
+		n := e.board.decided()
+		e.board.refreshForges(context.Background(), false)
+		e.board.settle(n)
+		checks, _, _ := gl.counts()
 		e.board.mu.Lock()
 		moved := e.board.hostStampLocked(glHost) != before
 		_, held := e.board.issuesHold[model.GitLabHostname(glHost)]
-		due := e.board.glHosts[glHost].at.IsZero()
 		e.board.mu.Unlock()
-		if !moved || held != c.held || !due {
-			t.Errorf("%s: stamp moved %v, held %v, check due %v", name, moved, held, due)
+		if !moved || held != c.held || checks != asked+1 {
+			t.Errorf("%s: stamp moved %v, held %v, checks again %d", name, moved, held, checks-asked)
 		}
 	}
 }
@@ -1875,14 +1887,20 @@ func TestLeftoversOlderLogoutDoesNotOverrideANewerDecision(t *testing.T) {
 	}
 }
 
-// A look that was under way when the board forgot its yes for the host (its
-// decisions are bounded, no logout was seen, no stamp moved) does not publish
-// what it found there either: the page lists no host without a decision.
+// A look that was under way when the board forgot its yes for the host (no
+// logout was seen, no stamp moved) does not publish what it found there
+// either: the page lists no host without a yes. A host with no decision is
+// due at once, so the tick's own refresh may check it again while the look
+// runs; that check gets no answer here, so the host has no yes when the look
+// publishes whichever comes first. (A yes given meanwhile, with the stamp
+// unchanged, is the same login's: its rows may show. The board itself only
+// drops decisions with the stamp moved: noteHostLocked's bound.)
 func TestLeftoversHostDecisionDroppedDuringALook(t *testing.T) {
 	e, gl := newGitLabLeftoverEnv(t, "")
 	b := e.board
 	gl.mu.Lock()
 	gl.evGate = func() {
+		gl.setHost(glHost, errors.New("fake: no answer"))
 		b.mu.Lock()
 		delete(b.glHosts, glHost)
 		b.mu.Unlock()

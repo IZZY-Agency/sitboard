@@ -16,8 +16,14 @@ func TestCountsWorkNotWaiting(t *testing.T) {
 		}
 		_ = x
 	}
-	work := Of(3, spin)
-	wait := Of(3, func() { time.Sleep(50 * time.Millisecond) })
+	work, err := Of(3, spin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := Of(3, func() { time.Sleep(50 * time.Millisecond) })
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("work %s, a 50 ms wait %s", work, wait)
 	if work <= 0 {
 		t.Fatalf("work cost %s", work)

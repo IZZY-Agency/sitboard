@@ -503,22 +503,27 @@ func TestNewWorkComesBeforeTheEndedLeft(t *testing.T) {
 }
 
 // Each ended session's folder lookup gets its own wait, not what is left of
-// the pass's: a pass of several ended sessions sends them all.
+// the pass's: a pass of several ended sessions sends them all. Time is the
+// prober's own clock: each lookup takes 60 ms of it out of a 100 ms budget,
+// so a second session waiting on what is left of the pass's would see its
+// deadline pass (#201: on real time, a loaded machine did that too).
 func TestEachLastPassWaitsOnItsOwn(t *testing.T) {
 	e := newEnv(t)
 	const second = "77777777-7777-4777-8777-777777777777"
 	a := e.endedTranscript(endedID, "", fixedNow)
 	b := e.endedTranscript(second, "", fixedNow)
 	ad := e.adapter()
+	clock := newFakeClock(t, fixedNow, 100*time.Millisecond)
 	ad.prober = testProber(t, func(jobs []probeJob, _ string) []probeResult {
-		time.Sleep(60 * time.Millisecond)
+		<-clock.asked // the prober waits on this lookup's deadline
+		clock.advance(60 * time.Millisecond)
 		out := make([]probeResult, 0, len(jobs))
 		for _, j := range jobs {
 			out = append(out, probeResult{probeJob: j, group: j.folder})
 		}
 		return out
 	})
-	ad.prober.budget, ad.prober.expiry = 100*time.Millisecond, at
+	ad.prober.budget, ad.prober.expiry, ad.prober.now = clock.budget, clock.at, clock.now
 	ix := newIndexer(ad)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -533,8 +538,10 @@ func TestEachLastPassWaitsOnItsOwn(t *testing.T) {
 			if r.d.Folder != alphaF {
 				t.Fatalf("%+v", r)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("an ended session waited for a later pass")
+		case <-clock.passed:
+			t.Fatal("an ended session's deadline passed: it waited on what was left of the pass's")
+		case <-time.After(30 * time.Second): // a hang, not the verdict
+			t.Fatal("an ended session was never sent")
 		}
 	}
 }
@@ -1098,4 +1105,78 @@ func TestEndedInThisRunIsNotBackfill(t *testing.T) {
 func TestBackfillDoneWithoutClaudeCode(t *testing.T) {
 	a := newAdapter(t, Options{Home: t.TempDir()})
 	run(t, a).wait(t, 2*time.Second, "done without Claude Code", backfillDone)
+}
+
+// fakeClock is a prober's clock that moves only when a test advances it; its
+// deadline fires when it passes it. It holds one deadline, the last asked
+// for: the lookups it serves run one after another, and the wait of one that
+// answered is over. A lookup that waits on asked moves the clock only once
+// the prober waits on its deadline. A deadline further off than the budget
+// was not set from this clock, and fails the test.
+type fakeClock struct {
+	tb      testing.TB
+	budget  time.Duration
+	mu      sync.Mutex
+	t       time.Time
+	pending *fakeDeadline
+	asked   chan struct{} // a token for each deadline asked for
+	passed  chan struct{} // closed once a deadline has passed
+}
+
+type fakeDeadline struct {
+	until time.Time
+	ch    chan time.Time
+}
+
+func newFakeClock(tb testing.TB, start time.Time, budget time.Duration) *fakeClock {
+	return &fakeClock{tb: tb, budget: budget, t: start, asked: make(chan struct{}, 64), passed: make(chan struct{})}
+}
+
+// pass notes that a deadline has passed.
+func (c *fakeClock) pass() {
+	select {
+	case <-c.passed:
+	default:
+		close(c.passed)
+	}
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+// at is the prober's expiry on this clock.
+func (c *fakeClock) at(until time.Time) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer func() {
+		select {
+		case c.asked <- struct{}{}:
+		default:
+		}
+	}()
+	if until.After(c.t.Add(c.budget)) {
+		c.tb.Errorf("a deadline of %v is more than the budget past the clock's %v: not set from it", until, c.t)
+	}
+	if !c.t.Before(until) {
+		c.pass()
+		return expiredNow
+	}
+	c.pending = &fakeDeadline{until, make(chan time.Time)}
+	return c.pending.ch
+}
+
+// advance moves the clock on by d and fires the deadlines it passes, before
+// it returns.
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+	if c.pending != nil && !c.t.Before(c.pending.until) {
+		c.pass()
+		close(c.pending.ch)
+		c.pending = nil
+	}
 }

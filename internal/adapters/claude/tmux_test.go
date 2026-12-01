@@ -1,8 +1,11 @@
 package claude
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -200,10 +203,24 @@ func TestAgtermIDOf(t *testing.T) {
 		cmd.Env = append(slices.DeleteFunc(os.Environ(), func(e string) bool {
 			return strings.HasPrefix(e, "AGTERM_SESSION_ID=") || strings.HasPrefix(e, "TMUX=") || strings.HasPrefix(e, "TMUX_PANE=")
 		}), append(env, helperWaits+"=1")...)
-		if err := cmd.Start(); err != nil { // returns once it runs, with its environment
+		stdin, err := cmd.StdinPipe() // closed at the end, it lets the child exit
+		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		// Start returns once the exec has begun, and Linux shows the new
+		// environment a moment later (/proc/<pid>/environ is empty until the
+		// kernel has placed it, #201). The child's own line says it runs.
+		if line, err := bufio.NewReader(stdout).ReadString('\n'); line != helperReady+"\n" {
+			t.Fatalf("the child did not start: %q, %v", line, err)
+		}
 		return cmd.Process.Pid
 	}
 	if got := AgtermIDOf(child("AGTERM_SESSION_ID=" + id)); got != strings.ToUpper(id) {
@@ -221,13 +238,18 @@ func TestAgtermIDOf(t *testing.T) {
 
 const helperWaits = "SITBOARD_TEST_HELPER_WAITS"
 
+// helperReady is the line TestHelperWaits prints once it runs.
+const helperReady = "helper running"
+
 // TestHelperWaits is the child process of TestAgtermIDOf: with the variable
-// set it waits to be killed; otherwise it does nothing.
+// set it says it runs, then waits until its input is closed; otherwise it
+// does nothing.
 func TestHelperWaits(t *testing.T) {
 	if os.Getenv(helperWaits) == "" {
 		return
 	}
-	time.Sleep(30 * time.Second)
+	fmt.Println(helperReady)
+	_, _ = io.Copy(io.Discard, os.Stdin)
 }
 
 func TestProcessAlive(t *testing.T) {

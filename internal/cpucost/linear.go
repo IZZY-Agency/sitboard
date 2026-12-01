@@ -25,17 +25,26 @@ const (
 // input of size n, at4N on one of size 4n. The least CPU time of runs runs of
 // each is compared, so the verdict does not depend on the machine's speed.
 // The two sizes take turns, so a slow stretch of the machine meets both.
+// When a size had no clean run (see Of), Linear says so and judges nothing.
 func Linear(t testing.TB, runs int, what string, atN, at4N func()) {
 	t.Helper()
-	var tn, t4n time.Duration
-	for i := range max(runs, 1) {
-		a, b := Of(1, atN), Of(1, at4N)
-		if i == 0 || a < tn {
-			tn = a
+	tn, t4n := time.Duration(-1), time.Duration(-1)
+	var failed error
+	least := func(best *time.Duration, fn func()) {
+		d, err := Of(1, fn)
+		if err != nil {
+			failed = err
+		} else if *best < 0 || d < *best {
+			*best = d
 		}
-		if i == 0 || b < t4n {
-			t4n = b
-		}
+	}
+	for range max(runs, 1) {
+		least(&tn, atN)
+		least(&t4n, at4N)
+	}
+	if tn < 0 || t4n < 0 {
+		t.Errorf("%s: %v", what, failed)
+		return
 	}
 	t.Logf("%s: %s at n, %s at 4n", what, tn, t4n)
 	if err := judge(tn, t4n); err != nil {

@@ -133,7 +133,7 @@ func (ix *indexer) run(ctx context.Context) {
 			}
 			return strings.Compare(x.id, y.id)
 		})
-		ix.passUntil = time.Now().Add(ix.a.prober.budget)
+		ix.passUntil = ix.a.prober.clock().Add(ix.a.prober.budget)
 		endedRan := false // each pass runs at least one ended job, so the backlog always moves
 	pass:
 		for _, j := range order {
@@ -258,7 +258,7 @@ func (ix *indexer) tail(ctx context.Context, path, id string, now time.Time, end
 	t.tab = ix.a.prices.table(now)
 	t.probeUntil = ix.passUntil
 	if ended {
-		t.probeUntil = time.Now().Add(ix.a.prober.budget) // its own wait, not what is left of the pass's
+		t.probeUntil = ix.a.prober.clock().Add(ix.a.prober.budget) // its own wait, not what is left of the pass's
 	}
 	_, _ = t.update(ctx, now) // a vanished file keeps what was read; the registry notices the end
 	return t

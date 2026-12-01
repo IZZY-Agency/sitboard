@@ -62,6 +62,16 @@ type prober struct {
 	budget time.Duration // how long one pass waits for its lookups
 	// expiry fires at a pass's deadline; a nil channel never fires.
 	expiry func(until time.Time) <-chan time.Time
+	// now is the clock deadlines are set from; nil means time.Now.
+	now func() time.Time
+}
+
+// clock is the time deadlines are set from.
+func (p *prober) clock() time.Time {
+	if p.now == nil {
+		return time.Now()
+	}
+	return p.now()
 }
 
 // procProber is the product's only prober: every tailer of the process shares
@@ -207,7 +217,7 @@ func (t *tailer) probe(now time.Time) {
 	}
 	until := t.probeUntil
 	if until.IsZero() {
-		until = time.Now().Add(p.budget)
+		until = p.clock().Add(p.budget)
 	}
 	select {
 	case r := <-t.probing:

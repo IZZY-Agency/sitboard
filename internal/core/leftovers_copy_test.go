@@ -166,8 +166,12 @@ func TestALookOutranByTheOriginsTransportOffersNoLines(t *testing.T) {
 		e.inv.during = func() {
 			e.board.mu.Lock()
 			defer e.board.mu.Unlock()
+			// As a newer lookup's answer: one under way since the tick
+			// (it re-resolves live folders) read git before the change and
+			// is dropped (startResolveAsLocked), never applied over this.
 			for f, r := range e.board.repos {
 				change(&r)
+				e.board.repoGen[f]++
 				e.board.repos[f] = r
 				e.repos.set(f, r) // as git answers from now on
 			}
