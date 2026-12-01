@@ -80,7 +80,8 @@ type startHarness struct {
 	onPath       map[contract.StartTool]bool   // the tools whose executable is on the server's PATH
 	toolDirs     map[contract.StartTool]string // the tools' data folders, there at first
 	tickets      launch.Store
-	expiries     timers // the tickets' removals when they expire
+	expiries     timers  // the tickets' removals when they expire
+	opts         Options // what the handler was made from; see rebuild
 }
 
 // timers stands in for the store's AfterFunc: it keeps what was scheduled,
@@ -130,13 +131,25 @@ func newStartHarness(t *testing.T) *startHarness {
 		{Kind: contract.SourceCodex, State: contract.SourceOK},
 		{Kind: contract.SourceAgterm, State: contract.SourceOK},
 	}
-	h.h = New(Options{Board: h.board, Jumper: h.jumper, Token: testToken, Addr: testAddr, Assets: testAssets,
+	h.opts = Options{Board: h.board, Jumper: h.jumper, Token: testToken, Addr: testAddr, Assets: testAssets,
 		Openers:    map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux},
 		ToolOnPath: func(tool contract.StartTool) bool { return h.onPath[tool] },
 		ToolDirs:   h.toolDirs,
 		Launcher:   &Launcher{Bin: startBin, Tickets: h.tickets},
-		Now:        h.clock.Now})
+		Now:        h.clock.Now}
+	h.h = New(h.opts)
 	return h
+}
+
+// rebuild makes the handler again from the harness's options as change
+// leaves them. A test that needs other options changes these, never builds
+// its own: options made from nothing lack ToolOnPath and ToolDirs, and the
+// handler then looks for the tools on the PATH of the machine the test runs
+// on (claude is on a developer's machine, not on a CI runner).
+func (h *startHarness) rebuild(change func(*Options)) {
+	o := h.opts
+	change(&o)
+	h.h = New(o)
 }
 
 // newTickets is a ticket store in a home folder of the test's own.
@@ -668,9 +681,9 @@ func TestStartNoTicketAnswersCopy(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-		Openers:  map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux},
-		Launcher: &Launcher{Bin: startBin, Tickets: launch.Store{Dir: filepath.Join(file, "starts"), Home: filepath.Dir(file), Now: time.Now}}})
+	h.rebuild(func(o *Options) {
+		o.Launcher = &Launcher{Bin: startBin, Tickets: launch.Store{Dir: filepath.Join(file, "starts"), Home: filepath.Dir(file), Now: time.Now}}
+	})
 	w := h.do(req(http.MethodPost, contract.PathIssueStart, startBody(34, "claude", "default", "agterm")))
 	wantStatus(t, w, http.StatusOK)
 	if got := started(t, w); got.Terminal != contract.StartCopy || h.agterm.count() != 0 || got.Note != noTicketNote {
@@ -697,9 +710,7 @@ func TestStartTicketFolderOpenToOthersAnswersCopy(t *testing.T) {
 // ticket deleted, the command to copy.
 func TestStartUnsafeBinaryAnswersCopy(t *testing.T) {
 	h := newStartHarness(t)
-	h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-		Openers:  map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux},
-		Launcher: &Launcher{Bin: "/opt/it's/sitboard", Tickets: h.tickets}})
+	h.rebuild(func(o *Options) { o.Launcher = &Launcher{Bin: "/opt/it's/sitboard", Tickets: h.tickets} })
 	w := h.do(req(http.MethodPost, contract.PathIssueStart, startBody(34, "claude", "default", "agterm")))
 	wantStatus(t, w, http.StatusOK)
 	if got := started(t, w); got.Terminal != contract.StartCopy || h.agterm.count() != 0 || h.ticketCount(t) != 0 {
@@ -710,8 +721,7 @@ func TestStartUnsafeBinaryAnswersCopy(t *testing.T) {
 // Without the launcher no terminal is offered: copy only.
 func TestStartOptionsWithoutALauncher(t *testing.T) {
 	h := newStartHarness(t)
-	h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-		Openers: map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux}})
+	h.rebuild(func(o *Options) { o.Launcher = nil })
 	w := h.do(req(http.MethodGet, contract.PathIssueStartOptions, ""))
 	wantStatus(t, w, http.StatusOK)
 	var got contract.IssueStartOptions
@@ -728,9 +738,7 @@ func TestStartOptionsWithoutALauncher(t *testing.T) {
 func TestStartWithoutALauncherSaysWhy(t *testing.T) {
 	h := newStartHarness(t)
 	const why = "sitboard cannot find this account's home folder"
-	h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-		Openers:     map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux},
-		LauncherOff: why})
+	h.rebuild(func(o *Options) { o.Launcher, o.LauncherOff = nil, why })
 	for _, terminal := range []string{"agterm", "copy"} {
 		w := h.do(req(http.MethodPost, contract.PathIssueStart, startBody(34, "claude", "default", terminal)))
 		wantStatus(t, w, http.StatusOK)
@@ -751,12 +759,10 @@ func TestStartFallsBackToCopyWhenTheTerminalIsNotThere(t *testing.T) {
 		mod      func(*startHarness)
 	}{
 		{"no agterm opener", "agterm", func(h *startHarness) {
-			h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-				Openers: map[contract.StartTerminal]source.Opener{contract.StartTmux: h.tmux}, Launcher: &Launcher{Bin: startBin, Tickets: h.tickets}})
+			h.rebuild(func(o *Options) { o.Openers = map[contract.StartTerminal]source.Opener{contract.StartTmux: h.tmux} })
 		}},
 		{"no launcher", "agterm", func(h *startHarness) {
-			h.h = New(Options{Board: h.board, Token: testToken, Addr: testAddr, Assets: testAssets, Now: h.clock.Now,
-				Openers: map[contract.StartTerminal]source.Opener{contract.StartAgterm: h.agterm, contract.StartTmux: h.tmux}})
+			h.rebuild(func(o *Options) { o.Launcher = nil })
 		}},
 		{"agterm not ready", "agterm", func(h *startHarness) { h.agterm.ready = false }},
 		{"tmux not ready", "tmux", func(h *startHarness) { h.tmux.ready = false }},

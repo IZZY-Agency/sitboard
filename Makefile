@@ -31,10 +31,10 @@ HAS_CMD := $(wildcard cmd/sitboard/main.go)
 SITE_DIR := site
 HAS_SITE := $(wildcard $(SITE_DIR)/package.json)
 
-.PHONY: check build test lint web-deps web-check web-build go-build contract contract-check facts facts-confirm private private-all \
+.PHONY: check build test test-bare lint web-deps web-check web-build go-build contract contract-check facts facts-confirm private private-all \
 	notices notices-check release verify-release export-gates release-test release-test-linux test-tmux-linux print-version
 
-check: lint test web-check site-sync contract-check notices-check private export-gates release-test
+check: lint test test-bare web-check site-sync contract-check notices-check private export-gates release-test
 	@echo "make check: all steps passed"
 
 build: web-build go-build
@@ -44,6 +44,27 @@ lint:
 
 test:
 	go test -race ./...
+
+# test-bare runs the Go tests again as a CI runner sees the machine: nothing
+# from this shell's environment, a PATH with only Go's own folder, git and the
+# system folders (no claude, codex, agterm, agtermctl, tmux, gh or glab), and
+# an empty HOME. A test that passes only because a tool is installed or a
+# variable is set here fails here, not in the public repository's CI
+# (ticket #197). Tests that need a real tool skip themselves without it. Go's
+# build and module caches are this machine's, so nothing is downloaded, and
+# the test cache works: it knows which variables and files a test read, so
+# HOME is an empty folder at the same path every run (one per checkout,
+# outside it, so git run by a test there never finds this repository).
+test-bare:
+	@git="$$(command -v git)" || { echo "test-bare: needs git" >&2; exit 2; }; \
+	t="$${TMPDIR:-/tmp}"; dir="$${t%/}/sitboard-test-bare-$$(printf '%s' "$(CURDIR)" | cksum | cut -d' ' -f1)"; \
+	rm -rf "$$dir" && mkdir -m 700 "$$dir" && trap 'rm -rf "$$dir"' EXIT && mkdir "$$dir/home" "$$dir/bin" && \
+	ln -s "$$git" "$$dir/bin/git" && \
+	echo "test-bare: go test ./... with PATH=<go>:<git>:/usr/bin:/bin:/usr/sbin:/sbin and an empty HOME" && \
+	env -i PATH="$$(go env GOROOT)/bin:$$dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+		HOME="$$dir/home" TMPDIR="$$t" GOTOOLCHAIN=local \
+		GOCACHE="$$(go env GOCACHE)" GOMODCACHE="$$(go env GOMODCACHE)" GOPATH="$$(go env GOPATH)" \
+		go test ./...
 
 # PRIVATE_FLAGS: CI passes --no-denylist (it has no deny-list); locally the list is required.
 private:
